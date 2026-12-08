@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>麻雀セット出欠確認表</title>
-  <link rel="stylesheet" href="style.css?v=20261128v3" />
+  <link rel="stylesheet" href="style.css?v=20261208v5" />
 </head>
 <body>
   <header class="app-header">
@@ -14,7 +14,6 @@
         <span>麻雀セット出欠確認表</span>
       </a>
       <div class="header-actions">
-        <button id="btn-go-home" class="btn btn-sm btn-outline-light hidden" type="button">一覧へ</button>
         <button id="btn-go-create" class="btn btn-sm btn-outline-light" type="button">＋ 新規作成</button>
       </div>
     </div>
@@ -194,15 +193,6 @@
             </label>
           </div>
 
-          <div class="form-group">
-            <label for="ev-notify-mode">幹事へのLINE自動通知（LINE連携後に有効）</label>
-            <select id="ev-notify-mode">
-              <option value="all" selected>回答・変更があるたびに通知</option>
-              <option value="full_only">満員になった時だけ通知（通数節約）</option>
-              <option value="off">通知しない（前日リマインドもOFF）</option>
-            </select>
-          </div>
-
           <!-- 日程入力エリア（単日モード） -->
           <div id="single-dates-area" class="dates-panel">
             <div class="dates-panel-head">
@@ -242,7 +232,7 @@
             <textarea id="ev-note" rows="3" placeholder="例：ノーレート・赤あり。途中参加OKです！"></textarea>
           </div>
 
-          <button type="submit" class="btn btn-primary btn-lg btn-block">イベントを作成する</button>
+          <button type="submit" id="btn-create-submit" class="btn btn-primary btn-lg btn-block">イベントを作成する</button>
         </form>
       </div>
 
@@ -266,8 +256,9 @@
          ビュー2：招待回答画面（ゲスト用）
     ===================================== -->
     <section id="view-guest" class="hidden">
-      <div class="sub-nav-row">
+      <div class="sub-nav-row actions-row">
         <button type="button" id="btn-guest-go-home" class="btn btn-secondary btn-sm">← イベント一覧を見る</button>
+        <button type="button" id="btn-guest-back-admin" class="btn btn-primary btn-sm hidden">← 幹事画面に戻る</button>
       </div>
 
       <div class="card event-hero">
@@ -453,14 +444,6 @@
           </label>
         </div>
         <div class="form-group">
-          <label for="admin-edit-notify-mode">LINE自動通知設定（LINE連携後に有効）</label>
-          <select id="admin-edit-notify-mode">
-            <option value="all">回答・変更があるたびに通知</option>
-            <option value="full_only">満員になった時だけ通知</option>
-            <option value="off">通知しない（前日リマインドもOFF）</option>
-          </select>
-        </div>
-        <div class="form-group">
           <label for="admin-edit-note">詳細メモ</label>
           <textarea id="admin-edit-note" rows="2"></textarea>
         </div>
@@ -511,6 +494,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
-  <script src="engine.js?v=20261128v3"></script>
+  <script src="engine.js?v=20261208v5"></script>
 </body>
 </html>
