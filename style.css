@@ -136,6 +136,7 @@ body {
 
 #view-create,
 #view-guest,
+#view-guest-multi,
 #view-admin,
 #view-error {
   max-width: 740px;
@@ -1672,7 +1673,6 @@ select:focus {
   align-items: center;
   justify-content: center;
   z-index: 300;
-  backdrop-filter: blur(2px);
 }
 
 .spinner {
@@ -1718,4 +1718,202 @@ select:focus {
   .control-form-grid {
     grid-template-columns: 1fr;
   }
+}
+
+
+/* =====================================================
+   複数イベント選択バー（幹事ダッシュボード）
+===================================================== */
+.batch-select-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 10px;
+}
+
+.batch-select-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.batch-select-count {
+  font-size: 0.92rem;
+  font-weight: 800;
+  color: var(--primary);
+}
+
+.batch-select-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.col-select {
+  width: 48px;
+  min-width: 48px;
+  text-align: center;
+}
+
+.dash-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.dash-select-chk {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  margin: 0;
+}
+
+.dash-select-mobile-text {
+  display: none;
+}
+
+.dashboard-table tbody tr.row-selected {
+  background: #f0fdf4;
+}
+
+@media (max-width: 700px) {
+  .batch-select-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .batch-select-actions .btn {
+    flex: 1;
+  }
+
+  .dashboard-table td.col-select {
+    text-align: left;
+    padding-bottom: 8px;
+    margin-bottom: 6px;
+    border-bottom: 1px dashed var(--border);
+  }
+
+  .dash-select-mobile-text {
+    display: inline;
+  }
+
+  .dashboard-table tbody tr.row-selected {
+    border-color: var(--line-green);
+    background: #f5fdf7;
+  }
+}
+
+/* =====================================================
+   複数イベントまとめ招待・一括回答画面（ゲスト用）
+===================================================== */
+.multi-invite-hero {
+  border-left: 5px solid var(--primary);
+}
+
+.banner-info {
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+
+.multi-guest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.multi-ev-card {
+  margin-bottom: 0;
+  border-left: 4px solid var(--primary);
+}
+
+.multi-ev-card.answered {
+  border-left-color: var(--ok);
+}
+
+.multi-ev-card.closed {
+  border-left-color: #94a3b8;
+  opacity: 0.9;
+}
+
+.multi-ev-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.multi-ev-title {
+  margin: 4px 0 6px;
+  font-size: 1.15rem;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.multi-ev-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.92rem;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.multi-ev-count-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: #f4f8f5;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 0.9rem;
+}
+
+.multi-ev-count-strip strong {
+  color: var(--primary);
+}
+
+.multi-ev-memo-input {
+  margin-top: 8px;
+}
+
+.multi-ev-cal-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #bfdbfe;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.multi-ev-cal-row .btn {
+  flex: 1 1 150px;
+}
+
+.multi-submit-card {
+  position: sticky;
+  bottom: 8px;
+  z-index: 40;
+  border: 2px solid var(--primary);
+  box-shadow: 0 6px 20px rgba(15, 35, 25, 0.16);
 }

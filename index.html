@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>麻雀セット出欠確認表</title>
-  <link rel="stylesheet" href="style.css?v=20261208v5" />
+  <link rel="stylesheet" href="style.css?v=20261209v12" />
 </head>
 <body>
   <header class="app-header">
     <div class="header-inner">
-      <a href="?" class="brand">
+      <a href="?" id="btn-brand-home" class="brand">
         <span class="brand-tile">發</span>
         <span>麻雀セット出欠確認表</span>
       </a>
@@ -31,7 +31,7 @@
       <h2>読み込みエラー</h2>
       <p id="error-message" style="white-space:pre-wrap;"></p>
       <div class="actions-row">
-        <a href="?" class="btn btn-primary">イベント一覧へ戻る</a>
+        <a href="?" id="btn-error-home" class="btn btn-primary">イベント一覧へ戻る</a>
       </div>
     </section>
 
@@ -97,6 +97,18 @@
           <span id="admin-count-badge" class="badge">0件</span>
         </div>
 
+        <!-- 複数イベント同時招待バー -->
+        <div id="dash-batch-bar" class="batch-select-bar hidden">
+          <div class="batch-select-info">
+            <span id="dash-batch-count" class="batch-select-count">選択中：0件</span>
+            <button type="button" id="btn-dash-select-toggle" class="btn-text-muted" style="margin:0;">表示中を全選択</button>
+          </div>
+          <div class="batch-select-actions">
+            <button type="button" id="btn-dash-batch-line" class="btn btn-line btn-sm" disabled>まとめてLINEで招待</button>
+            <button type="button" id="btn-dash-batch-copy" class="btn btn-secondary btn-sm" disabled>まとめURLコピー</button>
+          </div>
+        </div>
+
         <div id="dashboard-empty" class="empty-box hidden">
           <p class="empty-title">イベントはまだありません</p>
           <p class="muted-text" style="margin-bottom:0;">右上の「＋ 新規作成」から作成してください。</p>
@@ -110,6 +122,7 @@
           <table class="dashboard-table">
             <thead>
               <tr>
+                <th class="col-select">選択</th>
                 <th class="col-info">日時・イベント / 場所</th>
                 <th class="col-count">参加状況</th>
                 <th class="col-members">参加メンバー</th>
@@ -244,8 +257,11 @@
         </div>
         <p class="muted-text">フレンドへ招待を送るか、「詳細を開く」から管理画面へ移動できます。</p>
         <div id="batch-line-wrap" class="batch-line-wrap hidden">
-          <button type="button" id="btn-batch-line-share" class="btn btn-line btn-block">
-            作成した全日程をまとめてLINEで送る
+          <button type="button" id="btn-batch-line-share" class="btn btn-line btn-lg btn-block">
+            作成した全日程をまとめてLINEで招待する
+          </button>
+          <button type="button" id="btn-batch-url-copy" class="btn btn-secondary btn-sm btn-block" style="margin-top:6px;">
+            まとめ招待URLをコピー
           </button>
         </div>
         <div id="created-list" class="created-list"></div>
@@ -253,7 +269,7 @@
     </section>
 
     <!-- =====================================
-         ビュー2：招待回答画面（ゲスト用）
+         ビュー2：招待回答画面（単体イベント・ゲスト用）
     ===================================== -->
     <section id="view-guest" class="hidden">
       <div class="sub-nav-row actions-row">
@@ -304,6 +320,44 @@
           <button type="submit" id="btn-guest-submit" class="btn btn-primary btn-lg btn-block">回答を送信する</button>
           <p id="guest-saved-hint" class="saved-hint hidden">回答済みです。内容を書き換えて再送信すると上書き更新できます。</p>
         </form>
+      </div>
+    </section>
+
+    <!-- =====================================
+         ビュー2B：複数イベントまとめ招待・一括回答画面（ゲスト用）
+    ===================================== -->
+    <section id="view-guest-multi" class="hidden">
+      <div class="sub-nav-row actions-row space-between">
+        <button type="button" id="btn-multi-guest-go-home" class="btn btn-secondary btn-sm">← イベント一覧を見る</button>
+        <button type="button" id="btn-multi-guest-refresh" class="btn btn-secondary btn-sm">最新に更新</button>
+      </div>
+
+      <div class="card multi-invite-hero">
+        <div class="card-head-row" style="margin-bottom:6px;">
+          <h1 id="multi-guest-heading" class="section-title">招待されたイベント一覧</h1>
+          <span id="multi-guest-count-badge" class="badge badge-open">0件</span>
+        </div>
+        <p id="multi-guest-subtext" class="muted-text" style="margin-bottom:12px;">
+          各イベントの空き状況を確認しながら、この画面でまとめて出欠を回答できます。（※決まっている日程だけ選んで送信もOKです）
+        </p>
+
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="multi-guest-name">あなたの名前（全イベント共通・ニックネーム可） <span class="req">必須</span></label>
+          <input type="text" id="multi-guest-name" placeholder="例：タカシ" required />
+        </div>
+      </div>
+
+      <div id="multi-guest-missing-banner" class="banner banner-info hidden"></div>
+
+      <!-- 各イベントカード一覧 -->
+      <div id="multi-guest-events-list" class="multi-guest-list"></div>
+
+      <!-- 一括送信エリア -->
+      <div class="card multi-submit-card">
+        <button type="button" id="btn-multi-guest-submit" class="btn btn-primary btn-lg btn-block">
+          選択した回答をまとめて送信する
+        </button>
+        <p class="privacy-note" style="text-align:center;">※参加者の名前・条件メモは幹事のみ確認できます。</p>
       </div>
     </section>
 
@@ -449,7 +503,7 @@
         </div>
         <div class="actions-row space-between">
           <button type="button" id="btn-admin-save-settings" class="btn btn-primary">編集内容を保存</button>
-          <button type="button" id="btn-admin-delete-event" class="btn btn-danger-outline btn-sm">スプレッドシートから完全削除</button>
+          <button type="button" id="btn-admin-delete-event" class="btn btn-danger-outline btn-sm">イベントを削除</button>
         </div>
       </div>
     </section>
@@ -494,6 +548,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
-  <script src="engine.js?v=20261208v5"></script>
+  <script src="engine.js?v=20261209v12"></script>
 </body>
 </html>
