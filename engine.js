@@ -1,7 +1,7 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v12 同期競合防止＆履歴保護強化版）
- * 対応GASバージョン: 2026-12-09-v9
- * 修正点：書き込み操作中のバックグラウンドGET上書き防止(routeSeq) / 画面同期完了前の招待送信でも過去履歴を保護
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v13 白幕ロード廃止・即時UI反映・並列起動版）
+ * 対応GASバージョン: 2026-12-09-v10
+ * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
 
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbw-yNrj1KqUzx68Ar-NhDo9FgnetpyMoGdO_zAVdiM1yYHr-KJ0pHoqSVfAsVXailO5/exec';
@@ -1203,6 +1203,79 @@ function clearDashboardCache() {
   try { localStorage.removeItem(STORAGE_DASHBOARD_CACHE); } catch {}
 }
 
+function buildLocalSeedDashboard() {
+  const localEvents = loadLocalMyEvents();
+  if (localEvents.length === 0) return null;
+  const seeded = localEvents.map(e => {
+    const dates = Array.isArray(e.dates) ? e.dates : [];
+    const counts = {};
+    const dateMembers = {};
+    dates.forEach(d => {
+      counts[d.id || 'd1'] = { ok: 0, maybe: 0, ng: 0 };
+      dateMembers[d.id || 'd1'] = { ok: [], maybe: [], ng: [] };
+    });
+    return {
+      id: e.id,
+      admin_key: e.admin_key || '',
+      mode: e.mode || 'single',
+      title: e.title || '麻雀セット',
+      location: e.location || '',
+      fee: e.fee || '',
+      capacity: e.capacity || 4,
+      dates,
+      is_closed: false,
+      auto_close: true,
+      created_at: e.created_at || '',
+      counts,
+      date_members: dateMembers,
+      total_respondents: 0,
+      invited_count: 0,
+      _isSeed: true
+    };
+  });
+  return { events: seeded, invited_events: [] };
+}
+
+function upsertEventInDashboardCache(updatedEv, responses) {
+  if (!updatedEv || !updatedEv.id) return;
+  const cached = loadDashboardCache();
+  if (!cached) return;
+  const idx = cached.events.findIndex(e => e.id === updatedEv.id);
+  if (idx === -1) return;
+
+  const dates = Array.isArray(updatedEv.dates) ? updatedEv.dates : [];
+  const counts = {};
+  const dateMembers = {};
+  dates.forEach(d => {
+    counts[d.id] = { ok: 0, maybe: 0, ng: 0 };
+    dateMembers[d.id] = { ok: [], maybe: [], ng: [] };
+  });
+  (responses || []).forEach(r => {
+    const ans = r.answers || {};
+    dates.forEach(d => {
+      const st = ans[d.id];
+      if (st === 'ok' || st === 'maybe' || st === 'ng') {
+        counts[d.id][st]++;
+        dateMembers[d.id][st].push(r.name);
+      }
+    });
+  });
+
+  cached.events[idx] = Object.assign({}, cached.events[idx], {
+    title: updatedEv.title,
+    location: updatedEv.location,
+    fee: updatedEv.fee || '',
+    capacity: updatedEv.capacity,
+    dates,
+    is_closed: Boolean(updatedEv.is_closed),
+    auto_close: Boolean(updatedEv.auto_close),
+    counts,
+    date_members: dateMembers,
+    total_respondents: (responses || []).length
+  });
+  saveDashboardCache(cached.events, cached.invited_events);
+}
+
 function loadCachedLineProfile() {
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_LINE_PROFILE_CACHE) || 'null');
@@ -1298,18 +1371,36 @@ async function parseGasResponse(res) {
   }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 11000) {
+  if (typeof AbortController === 'undefined') {
+    return await fetch(url, options);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: ctrl.signal }));
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('サーバー応答がタイムアウトしました（再試行してください）');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function apiGet(params) {
   const qs = new URLSearchParams(params).toString();
-  const res = await fetch(`${GAS_API_URL}?${qs}`, { method: 'GET', redirect: 'follow' });
+  const res = await fetchWithTimeout(`${GAS_API_URL}?${qs}`, { method: 'GET', redirect: 'follow' }, 11000);
   return await parseGasResponse(res);
 }
 
 async function apiPost(payload) {
-  const res = await fetch(GAS_API_URL, {
+  const res = await fetchWithTimeout(GAS_API_URL, {
     method: 'POST',
     redirect: 'follow',
     body: JSON.stringify(payload)
-  });
+  }, 13000);
   return await parseGasResponse(res);
 }
 
@@ -1547,13 +1638,19 @@ async function init() {
     }
     renderInstantCacheForCurrentUrl();
 
-    // 2. LIFF初期化を完了させて最新のLINE名・同期フラグを確定してから1回だけGAS通信
-    const profileChanged = await initLiffIfAvailable();
-    if (profileChanged) {
-      clearDashboardCache();
-      clearAllSessionCaches();
-    }
-    await routeFromCurrentUrl();
+    // 2. LIFF初期化を待たずにGAS通信を即スタート（並列実行で待ち時間を半減）
+    const routePromise = routeFromCurrentUrl();
+    initLiffIfAvailable().then(async (profileChanged) => {
+      if (profileChanged || state.lineNameSyncNeeded) {
+        if (profileChanged) {
+          clearDashboardCache();
+          clearAllSessionCaches();
+        }
+        await routeFromCurrentUrl();
+      }
+    });
+
+    await routePromise;
   } catch (err) {
     hideLoading();
     console.error('初期化エラー:', err);
@@ -1574,7 +1671,7 @@ function bindStaticEvents() {
     navigateToUrl(`${getBaseUrl()}?view=create`);
   });
 
-  on('btn-home-refresh', 'click', () => loadDashboard(false));
+  on('btn-home-refresh', 'click', () => loadDashboard(true));
   on('btn-import-admin-url', 'click', handleImportAdminUrl);
 
   // ダッシュボード複数同時招待バー
@@ -1782,15 +1879,14 @@ async function openHomeView(updateHistory = false, seq = null) {
   setHeaderButtons('home');
   $('view-home').classList.remove('hidden');
 
-  const cached = loadDashboardCache();
+  const cached = loadDashboardCache() || buildLocalSeedDashboard();
   if (cached) {
     state.dashboardEvents = cached.events;
     state.invitedEvents = cached.invited_events;
     renderDashboardAll();
-    await loadDashboard(true, mySeq);
-  } else {
-    await loadDashboard(false, mySeq);
   }
+  // 白幕ロードは一切出さず、常に裏側（ボタン表示のみ更新中）で最新化
+  await loadDashboard(true, mySeq);
 }
 
 async function handleImportAdminUrl() {
@@ -2289,7 +2385,9 @@ function renderAdminDashboardList() {
       const m = ev.date_members?.[dId] || { ok: [], maybe: [], ng: [] };
       const rem = Math.max(0, ev.capacity - c.ok);
 
-      countHtml = `
+      countHtml = ev._isSeed
+        ? `<div class="dash-count-main">定員 ${ev.capacity}名</div><div class="dash-count-sub"><span class="sync-pill"><span class="sync-dot"></span>人数取得中</span></div>`
+        : `
         <div class="dash-count-main">参加 ${c.ok} / ${ev.capacity}名</div>
         <div class="dash-count-sub">
           <span>${rem === 0 ? '満員' : '残り' + rem + '枠'}</span>
@@ -2715,7 +2813,26 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
   if (!confirm(`${label}を削除します。よろしいですか？`)) return;
 
   state.isSubmitting = true;
-  showLoading('イベントを削除します...');
+  state.routeSeq++;
+
+  // 楽観的UI更新：確認OKの瞬間に一覧から消し、白幕ロードなしで即時遷移
+  removeMyEventHistory(eventId);
+  clearEventCache(eventId);
+  saveDashboardCache(state.dashboardEvents, state.invitedEvents);
+  showToast('イベントを削除しました');
+
+  if (redirectAfter) {
+    window.history.replaceState({}, '', getBaseUrl());
+    state.currentEventId = null;
+    state.currentAdminKey = null;
+    hideAllViews();
+    setHeaderButtons('home');
+    $('view-home').classList.remove('hidden');
+    renderDashboardAll();
+  } else {
+    renderDashboardAll();
+  }
+
   try {
     const res = await apiPost({
       action: 'admin_delete_event',
@@ -2724,22 +2841,10 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
       line_user_id: state.lineProfile?.userId || ''
     });
     if (!res.ok) throw new Error(res.error || '削除に失敗しました');
-
-    removeMyEventHistory(eventId);
-    clearEventCache(eventId);
-    saveDashboardCache(state.dashboardEvents, state.invitedEvents);
-    showToast('イベントを削除しました');
-
-    if (redirectAfter) {
-      await navigateToUrl(getBaseUrl());
-    } else {
-      renderDashboardAll();
-    }
   } catch (err) {
-    alert('削除エラー: ' + err.message);
+    alert('削除エラー（再読み込みして確認してください）: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    hideLoading();
   }
 }
 
@@ -3196,8 +3301,10 @@ async function handleBatchGuestSubmit() {
   const submitBtn = $('btn-multi-guest-submit');
   state.isSubmitting = true;
   state.routeSeq++;
-  if (submitBtn) submitBtn.disabled = true;
-  showLoading(`${itemsToSend.length}件の回答を送信中...`);
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = `${itemsToSend.length}件の回答を送信中...`;
+  }
 
   try {
     const res = await apiPost({
@@ -3237,8 +3344,11 @@ async function handleBatchGuestSubmit() {
     alert('送信エラー: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    if (submitBtn) submitBtn.disabled = false;
-    hideLoading();
+    const btnNow = $('btn-multi-guest-submit');
+    if (btnNow) {
+      btnNow.disabled = false;
+      btnNow.textContent = '選択した回答をまとめて送信する';
+    }
   }
 }
 
@@ -3421,8 +3531,10 @@ async function handleGuestSubmit(e) {
   const submitBtn = $('btn-guest-submit');
   state.isSubmitting = true;
   state.routeSeq++;
-  if (submitBtn) submitBtn.disabled = true;
-  showLoading('回答を送信中...');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '送信中...';
+  }
 
   try {
     const existingRid = getMyResponseId(ev.id);
@@ -3466,8 +3578,11 @@ async function handleGuestSubmit(e) {
     alert('送信エラー: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    if (submitBtn && !state.eventData?.event?.is_closed) submitBtn.disabled = false;
-    hideLoading();
+    const btnNow = $('btn-guest-submit');
+    if (btnNow && !state.eventData?.event?.is_closed) {
+      btnNow.disabled = false;
+      btnNow.textContent = state.eventData?.my_response ? '回答を更新する' : '回答を送信する';
+    }
   }
 }
 
@@ -3764,7 +3879,29 @@ async function handleDeleteResponse(resp) {
 
   state.isSubmitting = true;
   state.routeSeq++;
-  showLoading('回答を削除中...');
+
+  // 楽観的UI更新：即座に一覧と人数から削除（白幕ロードなし）
+  if (state.eventData && Array.isArray(state.eventData.responses)) {
+    state.eventData.responses = state.eventData.responses.filter(r => r.response_id !== resp.response_id);
+    const dates = Array.isArray(state.eventData.event?.dates) ? state.eventData.event.dates : [];
+    const newCounts = {};
+    dates.forEach(d => { newCounts[d.id] = { ok: 0, maybe: 0, ng: 0 }; });
+    state.eventData.responses.forEach(r => {
+      dates.forEach(d => {
+        const st = r.answers?.[d.id];
+        if (st === 'ok' || st === 'maybe' || st === 'ng') newCounts[d.id][st]++;
+      });
+    });
+    state.eventData.counts = newCounts;
+    state.eventData.total_respondents = state.eventData.responses.length;
+    if (!state.eventData._isPreviewStub) {
+      saveEventCache(state.currentEventId, state.eventData);
+    }
+    upsertEventInDashboardCache(state.eventData.event, state.eventData.responses);
+    renderAdminView(state.eventData);
+  }
+  showToast('回答を削除しました');
+
   try {
     const res = await apiPost({
       action: 'admin_delete_response',
@@ -3774,21 +3911,17 @@ async function handleDeleteResponse(resp) {
       response_id: resp.response_id
     });
     if (!res.ok) throw new Error(res.error || '削除に失敗しました');
-    clearDashboardCache();
-    showToast('回答を削除しました');
     if (res.is_admin && res.event) {
       state.eventData = res;
       saveEventCache(state.currentEventId, res);
+      upsertEventInDashboardCache(res.event, res.responses || []);
       state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
       renderAdminView(res);
-    } else {
-      await loadEventAndRender();
     }
   } catch (err) {
-    alert(err.message);
+    alert('削除エラー（再読み込みして確認してください）: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    hideLoading();
   }
 }
 
@@ -3799,10 +3932,22 @@ async function handleManualCloseToggle() {
   if (state.isSubmitting) return;
   const toggleEl = $('toggle-manual-close');
   const isClosed = toggleEl.checked;
+  const prevClosed = state.eventData?.event?.is_closed ?? !isClosed;
+
   state.isSubmitting = true;
   state.routeSeq++;
   toggleEl.disabled = true;
-  showLoading('受付状態を更新中...');
+
+  // 楽観的UI更新：押した瞬間にバッジとキャッシュを即反映（白幕ロードなし）
+  if (state.eventData && state.eventData.event) {
+    state.eventData.event.is_closed = isClosed;
+    if (!state.eventData._isPreviewStub) {
+      saveEventCache(state.currentEventId, state.eventData);
+    }
+    upsertEventInDashboardCache(state.eventData.event, state.eventData.responses || []);
+    renderAdminView(state.eventData);
+  }
+  showToast(isClosed ? '受付を締め切りました' : '受付を再開しました');
 
   try {
     const res = await apiPost({
@@ -3814,23 +3959,23 @@ async function handleManualCloseToggle() {
       updates: { is_closed: isClosed }
     });
     if (!res.ok) throw new Error(res.error);
-    clearDashboardCache();
-    showToast(isClosed ? '受付を締め切りました' : '受付を再開しました');
     if (res.is_admin && res.event) {
       state.eventData = res;
       saveEventCache(state.currentEventId, res);
+      upsertEventInDashboardCache(res.event, res.responses || []);
       state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
       renderAdminView(res);
-    } else {
-      await loadEventAndRender();
     }
   } catch (err) {
-    toggleEl.checked = !isClosed;
-    alert(err.message);
+    toggleEl.checked = prevClosed;
+    if (state.eventData && state.eventData.event) {
+      state.eventData.event.is_closed = prevClosed;
+      renderAdminView(state.eventData);
+    }
+    alert('更新エラー: ' + err.message);
   } finally {
     state.isSubmitting = false;
     toggleEl.disabled = false;
-    hideLoading();
   }
 }
 
@@ -3860,8 +4005,35 @@ async function handleAdminSaveSettings() {
   const saveBtn = $('btn-admin-save-settings');
   state.isSubmitting = true;
   state.routeSeq++;
-  if (saveBtn) saveBtn.disabled = true;
-  showLoading('編集内容を保存中...');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中...';
+  }
+
+  // 楽観的UI更新：即座に画面上の表示とキャッシュを更新（白幕ロードなし）
+  if (state.eventData && state.eventData.event) {
+    const optimisticDates = editedDates.map((d, i) => ({
+      id: d.id || ('d' + (i + 1)),
+      date: d.date,
+      time: d.time
+    }));
+    Object.assign(state.eventData.event, {
+      title,
+      capacity,
+      location,
+      fee,
+      auto_close: autoClose,
+      note,
+      dates: optimisticDates
+    });
+    if (!state.eventData._isPreviewStub) {
+      saveEventCache(state.currentEventId, state.eventData);
+    }
+    upsertEventInDashboardCache(state.eventData.event, state.eventData.responses || []);
+    renderAdminView(state.eventData);
+  }
+  if (location) saveLocationToHistory(location);
+  showToast('編集内容を保存しました');
 
   try {
     const res = await apiPost({
@@ -3881,23 +4053,22 @@ async function handleAdminSaveSettings() {
       }
     });
     if (!res.ok) throw new Error(res.error);
-    if (location) saveLocationToHistory(location);
-    clearDashboardCache();
-    showToast('編集内容を保存しました');
     if (res.is_admin && res.event) {
       state.eventData = res;
       saveEventCache(state.currentEventId, res);
+      upsertEventInDashboardCache(res.event, res.responses || []);
       state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
       renderAdminView(res);
-    } else {
-      await loadEventAndRender();
     }
   } catch (err) {
-    alert('保存エラー: ' + err.message);
+    alert('保存エラー（再読み込みして確認してください）: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    if (saveBtn) saveBtn.disabled = false;
-    hideLoading();
+    const btnNow = $('btn-admin-save-settings');
+    if (btnNow) {
+      btnNow.disabled = false;
+      btnNow.textContent = '編集内容を保存';
+    }
   }
 }
 

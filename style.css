@@ -1917,3 +1917,31 @@ select:focus {
   border: 2px solid var(--primary);
   box-shadow: 0 6px 20px rgba(15, 35, 25, 0.16);
 }
+
+/* =====================================================
+   即時表示・インライン同期用スタイル（白幕ロード廃止）
+===================================================== */
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--primary);
+  background: var(--primary-soft);
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line-green);
+  animation: pulseDot 1s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
