@@ -1,5 +1,5 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v13 白幕ロード廃止・即時UI反映・並列起動版）
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v15 削除ボタン無反応解消＆イベント読込高速化版）
  * 対応GASバージョン: 2026-12-09-v10
  * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
@@ -46,6 +46,7 @@ const state = {
   lineProfile: null,
   lineNameSyncNeeded: false,
   isSubmitting: false,
+  deletingEventIds: new Set(),
   routeSeq: 0
 };
 
@@ -1298,8 +1299,10 @@ function loadEventCache(eventId) {
   try {
     const raw = JSON.parse(sessionStorage.getItem(SESSION_EVENT_CACHE_PREFIX + eventId) || 'null');
     const expectedUid = state.lineProfile?.userId || '';
-    if (raw && (raw._cacheUid || '') === expectedUid && raw.event && raw.event.id === eventId) {
-      return raw;
+    if (raw && raw.event && raw.event.id === eventId) {
+      if (!expectedUid || (raw._cacheUid || '') === expectedUid || raw.is_admin === false) {
+        return raw;
+      }
     }
   } catch {}
   return null;
@@ -2808,11 +2811,11 @@ async function handleBatchLineShare() {
 }
 
 async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
-  if (state.isSubmitting) return;
+  if (!eventId || state.deletingEventIds.has(eventId)) return;
   const label = title ? `「${title}」` : 'このイベント';
   if (!confirm(`${label}を削除します。よろしいですか？`)) return;
 
-  state.isSubmitting = true;
+  state.deletingEventIds.add(eventId);
   state.routeSeq++;
 
   // 楽観的UI更新：確認OKの瞬間に一覧から消し、白幕ロードなしで即時遷移
@@ -2844,7 +2847,7 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
   } catch (err) {
     alert('削除エラー（再読み込みして確認してください）: ' + err.message);
   } finally {
-    state.isSubmitting = false;
+    state.deletingEventIds.delete(eventId);
   }
 }
 
@@ -2852,17 +2855,50 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
    イベントデータ取得＆画面振り分け（単体）
 ===================================================== */
 function buildSyntheticPayloadFromDashboard(evId) {
-  const dashEv = state.dashboardEvents.find(e => e.id === evId);
-  if (!dashEv || state.forcePreview) return null;
+  if (!evId || state.forcePreview) return null;
+  let dashEv = state.dashboardEvents.find(e => e.id === evId);
+  if (!dashEv) {
+    const localEv = loadLocalMyEvents().find(e => e.id === evId);
+    if (localEv) {
+      dashEv = Object.assign({}, localEv, {
+        is_closed: false,
+        auto_close: true,
+        note: '',
+        counts: {},
+        date_members: {},
+        total_respondents: 0,
+        invited_count: 0
+      });
+    }
+  }
+  if (!dashEv) return null;
+
   const responses = [];
   const dates = Array.isArray(dashEv.dates) ? dashEv.dates : [];
-  if (dashEv.mode === 'single' && dates[0]) {
-    const dId = dates[0].id;
+  const respMapByName = new Map();
+
+  dates.forEach((d, dIdx) => {
+    const dId = d.id || ('d' + (dIdx + 1));
     const m = dashEv.date_members?.[dId] || {};
-    (m.ok || []).forEach((name, idx) => responses.push({ response_id: 'tmp_ok_' + idx, name, answers: { [dId]: 'ok' }, condition_memo: '', updated_at: '' }));
-    (m.maybe || []).forEach((name, idx) => responses.push({ response_id: 'tmp_mb_' + idx, name, answers: { [dId]: 'maybe' }, condition_memo: '', updated_at: '' }));
-    (m.ng || []).forEach((name, idx) => responses.push({ response_id: 'tmp_ng_' + idx, name, answers: { [dId]: 'ng' }, condition_memo: '', updated_at: '' }));
-  }
+    ['ok', 'maybe', 'ng'].forEach(st => {
+      (m[st] || []).forEach((name, idx) => {
+        if (!name) return;
+        const key = String(name);
+        if (!respMapByName.has(key)) {
+          respMapByName.set(key, {
+            response_id: `tmp_${st}_${dId}_${idx}`,
+            name: key,
+            answers: {},
+            condition_memo: '',
+            updated_at: ''
+          });
+        }
+        respMapByName.get(key).answers[dId] = st;
+      });
+    });
+  });
+  respMapByName.forEach(r => responses.push(r));
+
   return {
     ok: true,
     is_admin: true,
