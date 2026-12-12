@@ -4,7 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>麻雀セット出欠確認表</title>
-  <link rel="stylesheet" href="style.css?v=20261209v15" />
+  <link rel="preconnect" href="https://script.google.com" crossorigin />
+  <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin />
+  <link rel="preconnect" href="https://static.line-scdn.net" crossorigin />
+  <link rel="stylesheet" href="style.css?v=20261212v43" />
 </head>
 <body>
   <header class="app-header">
@@ -199,6 +202,16 @@
             <input type="text" id="ev-fee" placeholder="例：1時間 1,200円（1人300円）／ パック 1人 2,000円" />
           </div>
 
+          <div class="form-group admin-join-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="ev-admin-join" checked />
+              <span>作成者（幹事）も自動で参加（◯）にする</span>
+            </label>
+            <div id="admin-join-name-wrap" class="admin-join-name-wrap">
+              <input type="text" id="ev-admin-join-name" placeholder="参加者一覧に表示するあなたの名前（空欄ならLINE名または「幹事」）" />
+            </div>
+          </div>
+
           <div class="form-group">
             <label class="checkbox-label">
               <input type="checkbox" id="ev-auto-close" checked />
@@ -307,6 +320,14 @@
         <form id="guest-form">
           <div class="form-group">
             <label for="guest-name">あなたの名前（ニックネーム可） <span class="req">必須</span></label>
+            <div id="guest-name-mode-wrap" class="name-mode-tabs hidden" role="tablist">
+              <button type="button" id="btn-guest-name-line" class="name-mode-tab active" data-name-mode="line">LINEの名前を使う</button>
+              <button type="button" id="btn-guest-name-custom" class="name-mode-tab" data-name-mode="custom">自分で入力する</button>
+            </div>
+            <div id="guest-name-line-preview" class="line-name-preview hidden">
+              <span class="line-name-badge">LINE名</span>
+              <strong id="guest-name-line-text"></strong>
+            </div>
             <input type="text" id="guest-name" placeholder="例：タカシ" required />
           </div>
 
@@ -343,6 +364,14 @@
 
         <div class="form-group" style="margin-bottom:0;">
           <label for="multi-guest-name">あなたの名前（全イベント共通・ニックネーム可） <span class="req">必須</span></label>
+          <div id="multi-name-mode-wrap" class="name-mode-tabs hidden" role="tablist">
+            <button type="button" id="btn-multi-name-line" class="name-mode-tab active" data-name-mode="line">LINEの名前を使う</button>
+            <button type="button" id="btn-multi-name-custom" class="name-mode-tab" data-name-mode="custom">自分で入力する</button>
+          </div>
+          <div id="multi-name-line-preview" class="line-name-preview hidden">
+            <span class="line-name-badge">LINE名</span>
+            <strong id="multi-name-line-text"></strong>
+          </div>
           <input type="text" id="multi-guest-name" placeholder="例：タカシ" required />
         </div>
       </div>
@@ -402,7 +431,10 @@
       <div class="card">
         <div class="card-head-row">
           <h2 class="section-title">出欠一覧（幹事限定）</h2>
-          <button type="button" id="btn-admin-refresh" class="btn btn-sm btn-secondary">最新に更新</button>
+          <div class="actions-row" style="gap:6px;">
+            <button type="button" id="btn-admin-self-answer" class="btn btn-sm btn-primary">自分の出欠を入力・変更</button>
+            <button type="button" id="btn-admin-refresh" class="btn btn-sm btn-secondary">最新に更新</button>
+          </div>
         </div>
         <div id="admin-summary-area"></div>
         <div id="admin-responses-area"></div>
@@ -547,7 +579,7 @@
   </div>
   <div id="toast" class="toast hidden"></div>
 
-  <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
-  <script src="engine.js?v=20261209v15"></script>
+  <script id="liff-sdk-script" charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js" async></script>
+  <script src="engine.js?v=20261212v43" defer></script>
 </body>
 </html>

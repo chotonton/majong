@@ -1,6 +1,6 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v15 削除ボタン無反応解消＆イベント読込高速化版）
- * 対応GASバージョン: 2026-12-09-v10
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v43 括弧付きURL取り込み対応・入力中満員バッジ同期・Flex長文保護版）
+ * 対応GASバージョン: 2026-12-12-v30
  * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
 
@@ -10,7 +10,9 @@ const LIFF_URL = 'https://liff.line.me/2013063753-jVKeROZt';
 
 const STORAGE_MY_EVENTS = 'mj_set_my_events_v1';
 const STORAGE_INVITED_EVENTS = 'mj_set_invited_events_v1';
+const STORAGE_HIDDEN_INVITED = 'mj_set_hidden_invited_v1';
 const STORAGE_GUEST_NAME = 'mj_set_guest_name_v1';
+const STORAGE_GUEST_NAME_MODE = 'mj_set_guest_name_mode_v1';
 const STORAGE_MY_RESPONSES = 'mj_set_my_responses_v1';
 const STORAGE_LOCATIONS = 'mj_set_locations_v1';
 const STORAGE_LAST_LINE_NAME = 'mj_set_last_line_name_v1';
@@ -19,6 +21,7 @@ const STORAGE_LINE_PROFILE_CACHE = 'mj_set_line_profile_v1';
 const SESSION_EVENT_CACHE_PREFIX = 'mj_set_ev_cache_v1_';
 const SESSION_BATCH_CACHE_PREFIX = 'mj_set_batch_cache_v1_';
 const MAX_BATCH_INVITE = 20;
+const MAX_CREATE_EVENTS = 30;
 
 const state = {
   createMode: 'single',
@@ -46,8 +49,21 @@ const state = {
   lineProfile: null,
   lineNameSyncNeeded: false,
   isSubmitting: false,
+  isSharing: false,
   deletingEventIds: new Set(),
-  routeSeq: 0
+  routeSeq: 0,
+  lastDashRenderSig: '',
+  lastEventRenderSig: '',
+  lastBatchRenderSig: '',
+  guestFormDirty: false,
+  batchFormDirty: false,
+  adminEditDirty: false,
+  guestNameMode: 'line',
+  batchNameMode: 'line',
+  guestNameTouched: false,
+  batchNameTouched: false,
+  guestCustomNameDraft: null,
+  batchCustomNameDraft: null
 };
 
 const calState = {
@@ -78,6 +94,15 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function safeStorageGet(key, fallback = '') {
+  try {
+    const val = localStorage.getItem(key);
+    return val === null ? fallback : val;
+  } catch {
+    return fallback;
+  }
 }
 
 function isLiffConfigured() {
@@ -228,10 +253,201 @@ function getLineSyncFields() {
   return obj;
 }
 
-function markLineNameSynced() {
+function markLineNameSynced(res = null) {
+  if (res && res.line_name_sync_deferred) return;
   if (state.lineProfile?.displayName) {
     try { localStorage.setItem(STORAGE_LAST_LINE_NAME, state.lineProfile.displayName); } catch {}
     state.lineNameSyncNeeded = false;
+  }
+}
+
+/* =====================================================
+   招待画面：LINE名自動反映／自分で入力 切替制御
+===================================================== */
+function normalizeSheetSafeName(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  const first = s.charAt(0);
+  if (first === '=') return '＝' + s.slice(1);
+  if (first === '+') return '＋' + s.slice(1);
+  if (first === '-') return '－' + s.slice(1);
+  if (first === "'") return '’' + s.slice(1);
+  return s;
+}
+
+function isSameLineName(a, b) {
+  const na = normalizeSheetSafeName(a);
+  const nb = normalizeSheetSafeName(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function loadSavedGuestNameMode() {
+  try {
+    const v = localStorage.getItem(STORAGE_GUEST_NAME_MODE);
+    if (v === 'line' || v === 'custom') return v;
+  } catch {}
+  return 'line';
+}
+
+function saveGuestNameMode(mode) {
+  try {
+    if (mode === 'line' || mode === 'custom') {
+      localStorage.setItem(STORAGE_GUEST_NAME_MODE, mode);
+    }
+  } catch {}
+}
+
+function getGuestNameDom(scope) {
+  const isMulti = scope === 'multi';
+  return {
+    wrap: $(isMulti ? 'multi-name-mode-wrap' : 'guest-name-mode-wrap'),
+    btnLine: $(isMulti ? 'btn-multi-name-line' : 'btn-guest-name-line'),
+    btnCustom: $(isMulti ? 'btn-multi-name-custom' : 'btn-guest-name-custom'),
+    preview: $(isMulti ? 'multi-name-line-preview' : 'guest-name-line-preview'),
+    previewText: $(isMulti ? 'multi-name-line-text' : 'guest-name-line-text'),
+    input: $(isMulti ? 'multi-guest-name' : 'guest-name')
+  };
+}
+
+function getCustomDraft(scope) {
+  return scope === 'multi' ? state.batchCustomNameDraft : state.guestCustomNameDraft;
+}
+
+function setCustomDraft(scope, val) {
+  const next = val === null ? null : String(val);
+  if (scope === 'multi') state.batchCustomNameDraft = next;
+  else state.guestCustomNameDraft = next;
+}
+
+function setGuestNameDisabled(scope, disabled) {
+  const dom = getGuestNameDom(scope);
+  const flag = Boolean(disabled);
+  if (dom.input) dom.input.disabled = flag;
+  if (dom.btnLine) dom.btnLine.disabled = flag;
+  if (dom.btnCustom) dom.btnCustom.disabled = flag;
+}
+
+function applyGuestNameMode(scope, mode, options = {}) {
+  const { customValue = null, focusInput = false } = options;
+  const dom = getGuestNameDom(scope);
+  if (!dom.input) return;
+
+  const isMulti = scope === 'multi';
+  const prevMode = isMulti ? state.batchNameMode : state.guestNameMode;
+  const lineName = String(state.lineProfile?.displayName || '').trim();
+  const hasLine = Boolean(lineName);
+  const resolvedMode = hasLine ? (mode === 'custom' ? 'custom' : 'line') : 'custom';
+
+  // カスタム入力欄が表示されていた場合は、切り替える前に現在の入力途中の文字を退避
+  if (prevMode === 'custom' && !dom.input.classList.contains('hidden') && customValue === null) {
+    setCustomDraft(scope, dom.input.value);
+  }
+
+  if (isMulti) state.batchNameMode = resolvedMode;
+  else state.guestNameMode = resolvedMode;
+
+  if (dom.wrap) dom.wrap.classList.toggle('hidden', !hasLine);
+  if (dom.previewText) dom.previewText.textContent = lineName;
+  if (dom.btnLine) {
+    dom.btnLine.classList.toggle('active', resolvedMode === 'line');
+    dom.btnLine.setAttribute('aria-selected', resolvedMode === 'line' ? 'true' : 'false');
+  }
+  if (dom.btnCustom) {
+    dom.btnCustom.classList.toggle('active', resolvedMode === 'custom');
+    dom.btnCustom.setAttribute('aria-selected', resolvedMode === 'custom' ? 'true' : 'false');
+  }
+
+  if (hasLine && resolvedMode === 'line') {
+    if (dom.preview) dom.preview.classList.remove('hidden');
+    dom.input.classList.add('hidden');
+    dom.input.required = false;
+  } else {
+    if (dom.preview) dom.preview.classList.add('hidden');
+    dom.input.classList.remove('hidden');
+    dom.input.required = true;
+    if (customValue !== null) {
+      dom.input.value = customValue;
+      setCustomDraft(scope, customValue);
+    } else {
+      let draft = getCustomDraft(scope);
+      if (draft === null) {
+        const savedCustom = safeStorageGet(STORAGE_GUEST_NAME);
+        draft = (savedCustom && !isSameLineName(savedCustom, lineName)) ? savedCustom : '';
+        setCustomDraft(scope, draft);
+      }
+      dom.input.value = draft;
+    }
+    if (focusInput && !dom.input.disabled) {
+      dom.input.focus();
+    }
+  }
+}
+
+function setupGuestNameField(scope, existingAnsweredName = '') {
+  const lineName = String(state.lineProfile?.displayName || '').trim();
+  const savedCustom = safeStorageGet(STORAGE_GUEST_NAME);
+  const answered = String(existingAnsweredName || '').trim();
+
+  if (lineName) {
+    if (answered) {
+      if (isSameLineName(answered, lineName)) {
+        setCustomDraft(scope, !isSameLineName(savedCustom, lineName) ? savedCustom : '');
+        applyGuestNameMode(scope, 'line');
+      } else {
+        applyGuestNameMode(scope, 'custom', { customValue: answered });
+      }
+    } else {
+      const pref = loadSavedGuestNameMode();
+      if (pref === 'custom' && savedCustom && !isSameLineName(savedCustom, lineName)) {
+        applyGuestNameMode(scope, 'custom', { customValue: savedCustom });
+      } else {
+        setCustomDraft(scope, !isSameLineName(savedCustom, lineName) ? savedCustom : '');
+        applyGuestNameMode(scope, 'line');
+      }
+    }
+  } else {
+    applyGuestNameMode(scope, 'custom', { customValue: answered || savedCustom || '' });
+  }
+}
+
+function resolveGuestNameForSubmit(scope) {
+  const dom = getGuestNameDom(scope);
+  const mode = scope === 'multi' ? state.batchNameMode : state.guestNameMode;
+  const lineName = String(state.lineProfile?.displayName || '').trim();
+  if (lineName && mode === 'line') {
+    return { name: lineName, mode: 'line' };
+  }
+  return { name: (dom.input?.value || '').trim(), mode: 'custom' };
+}
+
+function syncGuestNameUIsAfterLiffReady() {
+  const lineName = String(state.lineProfile?.displayName || '').trim();
+
+  // 単体招待画面が表示中の場合
+  const guestView = $('view-guest');
+  if (guestView && !guestView.classList.contains('hidden')) {
+    const myResName = state.eventData?.my_response?.name || '';
+    if (!lineName) {
+      applyGuestNameMode('single', 'custom');
+    } else if (state.guestNameTouched) {
+      // ユーザーが名前タブや入力欄を明示操作済みなら、現在のモードと入力文字をそのまま保護
+      applyGuestNameMode('single', state.guestNameMode);
+    } else {
+      setupGuestNameField('single', myResName);
+    }
+  }
+
+  // まとめ招待画面が表示中の場合
+  const multiView = $('view-guest-multi');
+  if (multiView && !multiView.classList.contains('hidden')) {
+    const answeredName = state.batchGuestItems.find(it => it.my_response?.name)?.my_response?.name || '';
+    if (!lineName) {
+      applyGuestNameMode('multi', 'custom');
+    } else if (state.batchNameTouched) {
+      applyGuestNameMode('multi', state.batchNameMode);
+    } else {
+      setupGuestNameField('multi', answeredName);
+    }
   }
 }
 
@@ -393,7 +609,7 @@ function renderGuestCalendarCard(ev, myRes) {
     item.innerHTML = `
       <div class="calendar-reg-date">◯ ${escapeHtml(formatDateLabel(d.date, d.time))}${ev.location ? ' ／ ' + escapeHtml(ev.location) : ''}</div>
       <div class="calendar-reg-btns">
-        <a href="${gcalUrl}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録</a>
+        <a href="${escapeHtml(gcalUrl)}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録</a>
         <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhone / 標準カレンダー (.ics)</button>
       </div>
     `;
@@ -413,9 +629,10 @@ function renderGuestCalendarCard(ev, myRes) {
 /* =====================================================
    LINE送信（単体招待 / 複数まとめ招待 / 開催確定・再確認）
 ===================================================== */
-function safeFlexStr(str, fallback = '-') {
+function safeFlexStr(str, fallback = '-', maxLen = 500) {
   const s = String(str || '').trim();
-  return s || fallback;
+  if (!s) return fallback;
+  return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
 }
 
 function buildFlexInfoRow(label, value) {
@@ -578,7 +795,7 @@ function buildBatchInviteMessage(eventsList) {
     ''
   ];
 
-  eventsList.forEach((ev, idx) => {
+  eventsList.slice(0, 12).forEach((ev, idx) => {
     const dates = Array.isArray(ev.dates) ? ev.dates : [];
     const dt = ev.mode === 'single' && dates[0]
       ? formatDateLabel(dates[0].date, dates[0].time)
@@ -589,6 +806,9 @@ function buildBatchInviteMessage(eventsList) {
     lines.push(`${idx + 1}. ${dt}｜${ev.title}`);
     if (metaParts.length > 0) lines.push(`   ${metaParts.join(' ／ ')}`);
   });
+  if (eventsList.length > 12) {
+    lines.push(`…ほか ${eventsList.length - 12} 件`);
+  }
 
   lines.push('');
   lines.push('▼まとめて確認・回答はこちら');
@@ -653,32 +873,47 @@ function buildNoticeFlexMessage(ctx) {
  * 戻り値: true=送信完了または共有画面起動 / false=LIFF選択画面でキャンセル
  */
 async function openLineShare(fallbackText, flexMessage = null) {
+  if (state.isSharing) return false;
   if (canUseShareTargetPicker()) {
-    if (flexMessage) {
+    state.isSharing = true;
+    try {
+      if (flexMessage) {
+        try {
+          const res = await liff.shareTargetPicker([flexMessage]);
+          if (res) {
+            showToast('LINEでカード送信しました！');
+            return true;
+          }
+          return false;
+        } catch (e) {
+          console.warn('Flex送信失敗、テキスト送信へ切替:', e);
+        }
+      }
       try {
-        const res = await liff.shareTargetPicker([flexMessage]);
+        const res = await liff.shareTargetPicker([{ type: 'text', text: fallbackText }]);
         if (res) {
-          showToast('LINEでカード送信しました！');
+          showToast('LINEで送信しました！');
           return true;
         }
         return false;
       } catch (e) {
-        console.warn('Flex送信失敗、テキスト送信へ切替:', e);
+        console.warn('ShareTargetPicker失敗、URL共有へ切替:', e);
       }
-    }
-    try {
-      const res = await liff.shareTargetPicker([{ type: 'text', text: fallbackText }]);
-      if (res) {
-        showToast('LINEで送信しました！');
-        return true;
-      }
-      return false;
-    } catch (e) {
-      console.warn('ShareTargetPicker失敗、URL共有へ切替:', e);
+    } finally {
+      state.isSharing = false;
     }
   }
 
-  const url = `https://line.me/R/share?text=${encodeURIComponent(fallbackText)}`;
+  let shareText = String(fallbackText || '');
+  let url = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+  if (url.length > 3500) {
+    // 非LIFFのURL共有上限を超える長文の場合は末尾のURLを保ったまま短縮
+    const urlMatch = shareText.trim().match(/https?:\/\/[^\s]+$/);
+    const tailUrl = urlMatch ? `\n\n${urlMatch[0]}` : '';
+    const maxHeadChars = 280;
+    shareText = shareText.slice(0, maxHeadChars).trimEnd() + '\n…（以下省略）' + tailUrl;
+    url = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+  }
   const opened = window.open(url, '_blank', 'noopener');
   if (!opened) window.location.href = url;
   return true;
@@ -745,12 +980,12 @@ function saveLocationToHistory(loc) {
   if (!cleaned) return;
   const list = loadLocationHistory().filter(item => item !== cleaned);
   list.unshift(cleaned);
-  localStorage.setItem(STORAGE_LOCATIONS, JSON.stringify(list.slice(0, 10)));
+  try { localStorage.setItem(STORAGE_LOCATIONS, JSON.stringify(list.slice(0, 10))); } catch {}
   renderLocationHistoryChips();
 }
 
 function removeLocationFromHistory(loc) {
-  localStorage.setItem(STORAGE_LOCATIONS, JSON.stringify(loadLocationHistory().filter(item => item !== loc)));
+  try { localStorage.setItem(STORAGE_LOCATIONS, JSON.stringify(loadLocationHistory().filter(item => item !== loc))); } catch {}
   renderLocationHistoryChips();
 }
 
@@ -795,36 +1030,48 @@ function setNoticeType(type) {
 }
 
 function setupConfirmSection(ev, counts) {
-  if (state.lastConfirmEventId !== ev.id) {
+  const isSameEvent = state.lastConfirmEventId === ev.id;
+  const dateWrap = $('confirm-date-wrap');
+  const dateSelect = $('confirm-date-select');
+  const prevSelectedDateId = isSameEvent && dateSelect ? dateSelect.value : '';
+
+  if (!isSameEvent) {
     const previewWrap = $('confirm-preview-wrap');
     const toggleBtn = $('btn-confirm-preview-toggle');
     if (previewWrap) previewWrap.classList.add('hidden');
     if (toggleBtn) toggleBtn.textContent = '文面を確認・編集';
     state.lastConfirmEventId = ev.id;
+    state.noticeType = 'confirm';
+    state.confirmCustomEdited = false;
   }
-  const dateWrap = $('confirm-date-wrap');
-  const dateSelect = $('confirm-date-select');
-  const dates = Array.isArray(ev.dates) ? ev.dates : [];
 
+  const dates = Array.isArray(ev.dates) ? ev.dates : [];
   if (ev.mode === 'multi' && dates.length > 1) {
     dateWrap.classList.remove('hidden');
-    let bestId = dates[0].id;
-    let bestOk = -1;
-    dates.forEach(d => {
-      const okCnt = counts?.[d.id]?.ok || 0;
-      if (okCnt > bestOk) { bestOk = okCnt; bestId = d.id; }
-    });
+    let selectedId = prevSelectedDateId && dates.some(d => d.id === prevSelectedDateId) ? prevSelectedDateId : '';
+    if (!selectedId) {
+      let bestId = dates[0].id;
+      let bestOk = -1;
+      dates.forEach(d => {
+        const okCnt = counts?.[d.id]?.ok || 0;
+        if (okCnt > bestOk) { bestOk = okCnt; bestId = d.id; }
+      });
+      selectedId = bestId;
+    }
     dateSelect.innerHTML = dates.map(d => {
       const c = counts?.[d.id] || { ok: 0 };
       const label = `${formatDateLabel(d.date, d.time)}（◯${c.ok}名）`;
-      return `<option value="${escapeHtml(d.id)}" ${d.id === bestId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+      return `<option value="${escapeHtml(d.id)}" ${d.id === selectedId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
     }).join('');
   } else {
     dateWrap.classList.add('hidden');
     dateSelect.innerHTML = '';
   }
 
-  setNoticeType('confirm');
+  document.querySelectorAll('.notice-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.noticeType === state.noticeType);
+  });
+  refreshNoticeMessageText(!isSameEvent);
 }
 
 function getNoticeContext() {
@@ -949,7 +1196,7 @@ function renderCalendarGrid() {
   $('cal-month-title').textContent = `${y}年 ${m + 1}月`;
 
   const grid = $('cal-grid');
-  grid.innerHTML = '';
+  const frag = document.createDocumentFragment();
 
   const firstDay = new Date(y, m, 1).getDay();
   const daysInMonth = new Date(y, m + 1, 0).getDate();
@@ -958,7 +1205,7 @@ function renderCalendarGrid() {
   for (let i = 0; i < firstDay; i++) {
     const empty = document.createElement('div');
     empty.className = 'cal-empty';
-    grid.appendChild(empty);
+    frag.appendChild(empty);
   }
 
   for (let d = 1; d <= daysInMonth; d++) {
@@ -997,8 +1244,10 @@ function renderCalendarGrid() {
         updateMultiConfirmButton();
       });
     }
-    grid.appendChild(btn);
+    frag.appendChild(btn);
   }
+  grid.innerHTML = '';
+  grid.appendChild(frag);
 }
 
 /* =====================================================
@@ -1054,10 +1303,19 @@ function buildTimeSelectHtml(sh = '13', sm = '00', eh = '19', em = '00') {
   `;
 }
 
-function bindTimeSelectEvents(rowEl) {
+function bindTimeSelectEvents(rowEl, onChange = null) {
   const endH = rowEl.querySelector('.sel-end-h');
   const endM = rowEl.querySelector('.sel-end-m');
-  endH.addEventListener('change', () => { endM.disabled = endH.value === ''; });
+  endH.addEventListener('change', () => {
+    endM.disabled = endH.value === '';
+    if (typeof onChange === 'function') onChange();
+  });
+  if (typeof onChange === 'function') {
+    ['.sel-start-h', '.sel-start-m', '.sel-end-m'].forEach(sel => {
+      const el = rowEl.querySelector(sel);
+      if (el) el.addEventListener('change', onChange);
+    });
+  }
 }
 
 function getLastRowTime(container, defaultEndH = '19') {
@@ -1091,7 +1349,7 @@ function loadLocalMyEvents() {
 }
 
 function saveLocalMyEvents(list) {
-  localStorage.setItem(STORAGE_MY_EVENTS, JSON.stringify(list.slice(0, 50)));
+  try { localStorage.setItem(STORAGE_MY_EVENTS, JSON.stringify(list.slice(0, 50))); } catch {}
 }
 
 function addMyEventHistory(item) {
@@ -1124,11 +1382,12 @@ function loadInvitedEventIds() {
 }
 
 function saveInvitedEventIds(ids) {
-  localStorage.setItem(STORAGE_INVITED_EVENTS, JSON.stringify(ids.slice(0, 50)));
+  try { localStorage.setItem(STORAGE_INVITED_EVENTS, JSON.stringify(ids.slice(0, 50))); } catch {}
 }
 
 function addInvitedEventHistory(eventId) {
   if (!eventId) return;
+  unhideInvitedEventIds(eventId);
   const list = loadInvitedEventIds().filter(id => id !== eventId);
   list.unshift(eventId);
   saveInvitedEventIds(list);
@@ -1136,11 +1395,40 @@ function addInvitedEventHistory(eventId) {
 
 function addInvitedEventHistoryBulk(eventIds) {
   if (!Array.isArray(eventIds) || eventIds.length === 0) return;
+  unhideInvitedEventIds(eventIds);
   let list = loadInvitedEventIds();
   const addSet = new Set(eventIds.filter(Boolean));
   list = list.filter(id => !addSet.has(id));
   list = [...eventIds.filter(Boolean), ...list];
   saveInvitedEventIds(list);
+}
+
+function loadHiddenInvitedIds() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(STORAGE_HIDDEN_INVITED) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function saveHiddenInvitedIds(ids) {
+  try { localStorage.setItem(STORAGE_HIDDEN_INVITED, JSON.stringify(ids.slice(0, 100))); } catch {}
+}
+
+function addHiddenInvitedEventId(eventId) {
+  if (!eventId) return;
+  const list = loadHiddenInvitedIds().filter(id => id !== eventId);
+  list.unshift(eventId);
+  saveHiddenInvitedIds(list);
+}
+
+function unhideInvitedEventIds(eventIds) {
+  const arr = Array.isArray(eventIds) ? eventIds.filter(Boolean) : (eventIds ? [eventIds] : []);
+  if (arr.length === 0) return;
+  const current = loadHiddenInvitedIds();
+  if (current.length === 0) return;
+  const removeSet = new Set(arr);
+  const next = current.filter(id => !removeSet.has(id));
+  if (next.length !== current.length) saveHiddenInvitedIds(next);
 }
 
 function removeInvitedEventHistory(eventId) {
@@ -1178,6 +1466,35 @@ function setMyResponseIdsBulk(idMap) {
   } catch {}
 }
 
+function removeMyResponseIdIfMatch(eventId, responseId) {
+  if (!eventId || !responseId) return;
+  try {
+    const map = loadMyResponseMap();
+    if (map[eventId] === responseId) {
+      delete map[eventId];
+      localStorage.setItem(STORAGE_MY_RESPONSES, JSON.stringify(map));
+    }
+  } catch {}
+}
+
+function pruneMyResponseIds(eventIds) {
+  const arr = Array.isArray(eventIds) ? eventIds.filter(Boolean) : (eventIds ? [eventIds] : []);
+  if (arr.length === 0) return;
+  try {
+    const map = loadMyResponseMap();
+    let changed = false;
+    arr.forEach(evId => {
+      if (Object.prototype.hasOwnProperty.call(map, evId)) {
+        delete map[evId];
+        changed = true;
+      }
+    });
+    if (changed) {
+      localStorage.setItem(STORAGE_MY_RESPONSES, JSON.stringify(map));
+    }
+  } catch {}
+}
+
 function loadDashboardCache() {
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_DASHBOARD_CACHE) || 'null');
@@ -1185,11 +1502,13 @@ function loadDashboardCache() {
     const expectedUid = state.lineProfile?.userId || '';
     if ((raw.uid || '') !== expectedUid) return null;
     if (!Array.isArray(raw.events) || !Array.isArray(raw.invited_events)) return null;
+    if (raw.events.some(e => e && e._isSeed)) return null;
     return raw;
   } catch { return null; }
 }
 
 function saveDashboardCache(events, invitedEvents) {
+  if (Array.isArray(events) && events.some(e => e && e._isSeed)) return;
   try {
     localStorage.setItem(STORAGE_DASHBOARD_CACHE, JSON.stringify({
       uid: state.lineProfile?.userId || '',
@@ -1239,10 +1558,6 @@ function buildLocalSeedDashboard() {
 
 function upsertEventInDashboardCache(updatedEv, responses) {
   if (!updatedEv || !updatedEv.id) return;
-  const cached = loadDashboardCache();
-  if (!cached) return;
-  const idx = cached.events.findIndex(e => e.id === updatedEv.id);
-  if (idx === -1) return;
 
   const dates = Array.isArray(updatedEv.dates) ? updatedEv.dates : [];
   const counts = {};
@@ -1262,19 +1577,109 @@ function upsertEventInDashboardCache(updatedEv, responses) {
     });
   });
 
-  cached.events[idx] = Object.assign({}, cached.events[idx], {
-    title: updatedEv.title,
-    location: updatedEv.location,
+  const patch = {
+    title: updatedEv.title || '',
+    location: updatedEv.location || '',
     fee: updatedEv.fee || '',
-    capacity: updatedEv.capacity,
+    capacity: updatedEv.capacity || 4,
+    note: updatedEv.note !== undefined ? String(updatedEv.note || '') : undefined,
     dates,
     is_closed: Boolean(updatedEv.is_closed),
     auto_close: Boolean(updatedEv.auto_close),
     counts,
     date_members: dateMembers,
     total_respondents: (responses || []).length
+  };
+  if (patch.note === undefined) delete patch.note;
+
+  // メモリ上のダッシュボード配列も同期更新（日時変更時も並び順を即同期）
+  const memIdx = state.dashboardEvents.findIndex(e => e.id === updatedEv.id);
+  if (memIdx !== -1) {
+    state.dashboardEvents[memIdx] = Object.assign({}, state.dashboardEvents[memIdx], patch);
+    sortClientEventsByDate(state.dashboardEvents);
+  }
+
+  // localStorageのダッシュボードキャッシュも同期更新
+  const cached = loadDashboardCache();
+  if (cached) {
+    const idx = cached.events.findIndex(e => e.id === updatedEv.id);
+    if (idx !== -1) {
+      cached.events[idx] = Object.assign({}, cached.events[idx], patch);
+      sortClientEventsByDate(cached.events);
+      saveDashboardCache(cached.events, cached.invited_events);
+    }
+  }
+}
+
+function sortClientEventsByDate(list) {
+  return list.sort((a, b) => {
+    const da = a.dates?.[0]?.date || '9999-12-31';
+    const db = b.dates?.[0]?.date || '9999-12-31';
+    if (da !== db) return da < db ? -1 : 1;
+    const ta = a.dates?.[0]?.time || '';
+    const tb = b.dates?.[0]?.time || '';
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return String(b.created_at || '').localeCompare(String(a.created_at || ''));
   });
-  saveDashboardCache(cached.events, cached.invited_events);
+}
+
+function prependEventsToDashboardCache(createdList) {
+  if (!Array.isArray(createdList) || createdList.length === 0) return;
+  const cached = loadDashboardCache();
+  const baseEvents = cached ? cached.events.slice() : state.dashboardEvents.slice();
+  const baseInvited = cached ? cached.invited_events.slice() : state.invitedEvents.slice();
+  const createdIds = new Set(createdList.map(ev => ev.id));
+  const keptEvents = baseEvents.filter(e => !createdIds.has(e.id));
+
+  const newDashRows = createdList.map(ev => {
+    const dates = Array.isArray(ev.dates) ? ev.dates : [];
+    const counts = {};
+    const dateMembers = {};
+    const joinedName = ev.admin_response?.name || '';
+    dates.forEach(d => {
+      counts[d.id] = { ok: joinedName ? 1 : 0, maybe: 0, ng: 0 };
+      dateMembers[d.id] = { ok: joinedName ? [joinedName] : [], maybe: [], ng: [] };
+    });
+    return {
+      id: ev.id,
+      admin_key: ev.admin_key || '',
+      mode: ev.mode || 'single',
+      title: ev.title || '',
+      location: ev.location || '',
+      fee: ev.fee || '',
+      capacity: ev.capacity || 4,
+      note: ev.note || '',
+      dates,
+      is_closed: false,
+      auto_close: ev.auto_close !== false,
+      notify_mode: ev.notify_mode || 'off',
+      created_at: ev.created_at || new Date().toISOString(),
+      counts,
+      date_members: dateMembers,
+      total_respondents: joinedName ? 1 : 0,
+      invited_count: 0
+    };
+  });
+
+  const merged = sortClientEventsByDate([...newDashRows, ...keptEvents]);
+  state.dashboardEvents = merged;
+  const hadLoadedDash = Boolean(cached) || baseEvents.length > 0 || baseInvited.length > 0;
+  if (hadLoadedDash) {
+    saveDashboardCache(merged, baseInvited);
+  }
+}
+
+function incrementInviteCountInDashboardCache(eventId) {
+  if (!eventId) return;
+  const memEv = state.dashboardEvents.find(e => e.id === eventId);
+  if (memEv) memEv.invited_count = (memEv.invited_count || 0) + 1;
+  const cached = loadDashboardCache();
+  if (!cached) return;
+  const idx = cached.events.findIndex(e => e.id === eventId);
+  if (idx !== -1) {
+    cached.events[idx].invited_count = (cached.events[idx].invited_count || 0) + 1;
+    saveDashboardCache(cached.events, cached.invited_events);
+  }
 }
 
 function loadCachedLineProfile() {
@@ -1347,6 +1752,12 @@ function saveBatchCache(ids, payload) {
   } catch {}
 }
 
+function clearBatchCache(ids) {
+  try {
+    if (ids && ids.length > 0) sessionStorage.removeItem(getBatchCacheKey(ids));
+  } catch {}
+}
+
 function clearAllSessionCaches() {
   try {
     const toRemove = [];
@@ -1410,8 +1821,28 @@ async function apiPost(payload) {
 /* =====================================================
    LIFF 初期化 & クエリ解析（LINE名変更の自動検知）
 ===================================================== */
+function waitForLiffSdk(timeoutMs = 5000) {
+  if (typeof liff !== 'undefined') return Promise.resolve(true);
+  const scriptEl = document.getElementById('liff-sdk-script');
+  if (!scriptEl) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(ok && typeof liff !== 'undefined');
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    scriptEl.addEventListener('load', () => finish(true), { once: true });
+    scriptEl.addEventListener('error', () => finish(false), { once: true });
+  });
+}
+
 async function initLiffIfAvailable() {
-  if (!isLiffConfigured() || typeof liff === 'undefined') return false;
+  if (!isLiffConfigured()) return false;
+  const sdkLoaded = await waitForLiffSdk(5000);
+  if (!sdkLoaded || typeof liff === 'undefined') return false;
   const prevUid = state.lineProfile?.userId || '';
   const prevName = state.lineProfile?.displayName || '';
   let profileChanged = false;
@@ -1426,7 +1857,7 @@ async function initLiffIfAvailable() {
         state.lineProfile = { userId: profile.userId, displayName: latestName };
         saveCachedLineProfile(state.lineProfile);
 
-        const prevLineName = localStorage.getItem(STORAGE_LAST_LINE_NAME) || '';
+        const prevLineName = safeStorageGet(STORAGE_LAST_LINE_NAME);
         if (latestName && prevLineName !== latestName) {
           state.lineNameSyncNeeded = true;
         }
@@ -1469,9 +1900,15 @@ function updateLineStatusBar() {
   if (state.lineProfile) {
     textEl.textContent = `LINE連携中：${state.lineProfile.displayName} さん（イベント自動同期ON）`;
     loginBtn.classList.add('hidden');
+    const joinNameInp = $('ev-admin-join-name');
+    if (joinNameInp && !joinNameInp.value.trim() && state.lineProfile.displayName) {
+      joinNameInp.value = state.lineProfile.displayName;
+    }
+    syncGuestNameUIsAfterLiffReady();
   } else {
     textEl.textContent = 'LINEログインすると作成・招待イベントの自動同期が使えます';
     loginBtn.classList.remove('hidden');
+    syncGuestNameUIsAfterLiffReady();
   }
 }
 
@@ -1486,8 +1923,12 @@ function parseUrlParams() {
 
   const rawState = params.get('liff.state');
   if (!id && !idsRaw && rawState) {
-    const qIdx = rawState.indexOf('?');
-    const queryStr = qIdx !== -1 ? rawState.slice(qIdx + 1) : rawState.replace(/^\/+/, '');
+    let decodedState = rawState;
+    if (!decodedState.includes('=') && decodedState.includes('%')) {
+      try { decodedState = decodeURIComponent(decodedState); } catch {}
+    }
+    const qIdx = decodedState.indexOf('?');
+    const queryStr = qIdx !== -1 ? decodedState.slice(qIdx + 1) : decodedState.replace(/^\/+/, '');
     if (queryStr.includes('=')) {
       const sub = new URLSearchParams(queryStr);
       id = sub.get('id') || '';
@@ -1546,52 +1987,21 @@ async function navigateToUrl(url, replace = false) {
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
-function renderInstantCacheForCurrentUrl() {
-  const { id, ids, preview, view } = parseUrlParams();
-  if (view === 'create') {
-    openCreateView(false);
-    return;
-  }
-  if (ids.length > 1) {
-    const cachedBatch = loadBatchCache(ids);
-    if (cachedBatch && cachedBatch.items.length > 1) {
-      state.currentBatchIds = ids;
-      state.batchGuestItems = cachedBatch.items;
-      renderBatchGuestView(cachedBatch.items, cachedBatch.missing_ids || []);
-    }
-    return;
-  }
-  const targetId = ids.length === 1 ? ids[0] : id;
-  if (targetId) {
-    if (!preview) {
-      const cachedEv = loadEventCache(targetId);
-      if (cachedEv) {
-        state.currentEventId = targetId;
-        state.eventData = cachedEv;
-        if (cachedEv.is_admin) {
-          if (cachedEv.admin_key) state.currentAdminKey = cachedEv.admin_key;
-          state.invitedHistory = Array.isArray(cachedEv.invited_memo) ? cachedEv.invited_memo : [];
-          renderAdminView(cachedEv);
-        } else {
-          renderGuestView(cachedEv);
-        }
-      }
-    }
-    return;
-  }
-  const cachedDash = loadDashboardCache();
-  if (cachedDash) {
-    hideAllViews();
-    setHeaderButtons('home');
-    $('view-home').classList.remove('hidden');
-    state.dashboardEvents = cachedDash.events;
-    state.invitedEvents = cachedDash.invited_events;
-    renderDashboardAll();
-  }
-}
 
 async function routeFromCurrentUrl(seq = null) {
   const mySeq = seq !== null ? seq : ++state.routeSeq;
+  state.guestFormDirty = false;
+  state.batchFormDirty = false;
+  state.adminEditDirty = false;
+  state.confirmCustomEdited = false;
+  state.lastConfirmEventId = null;
+  state.guestNameTouched = false;
+  state.batchNameTouched = false;
+  state.guestCustomNameDraft = null;
+  state.batchCustomNameDraft = null;
+  state.lastDashRenderSig = '';
+  state.lastEventRenderSig = '';
+  state.lastBatchRenderSig = '';
   const { id, ids, key, preview, view, myRid } = parseUrlParams();
 
   if (ids.length > 1) {
@@ -1634,14 +2044,14 @@ async function init() {
     bindStaticEvents();
     window.addEventListener('popstate', () => { routeFromCurrentUrl(); });
 
-    // 1. キャッシュ済みプロフィール＆キャッシュ済み画面を0msで即描画
+    // 1. キャッシュ済みプロフィールを復元
     const cachedProfile = loadCachedLineProfile();
     if (cachedProfile) {
       state.lineProfile = cachedProfile;
     }
-    renderInstantCacheForCurrentUrl();
 
-    // 2. LIFF初期化を待たずにGAS通信を即スタート（並列実行で待ち時間を半減）
+    // 2. routeFromCurrentUrl()内でキャッシュを0msで1回だけ即描画し、同時にGAS通信を並列開始
+    //    （LIFF SDKのasync読み込み完了を待たないため初回表示と通信が最速スタート）
     const routePromise = routeFromCurrentUrl();
     initLiffIfAvailable().then(async (profileChanged) => {
       if (profileChanged || state.lineNameSyncNeeded) {
@@ -1649,9 +2059,20 @@ async function init() {
           clearDashboardCache();
           clearAllSessionCaches();
         }
-        await routeFromCurrentUrl();
+        // 新規作成画面・編集中フォーム・送信/削除処理中をリセットしてしまわないよう保護
+        if (
+          parseUrlParams().view !== 'create' &&
+          !state.guestFormDirty &&
+          !state.batchFormDirty &&
+          !state.adminEditDirty &&
+          !state.confirmCustomEdited &&
+          !state.isSubmitting &&
+          state.deletingEventIds.size === 0
+        ) {
+          await routeFromCurrentUrl();
+        }
       }
-    });
+    }).catch(err => console.warn('LIFF後続同期エラー:', err));
 
     await routePromise;
   } catch (err) {
@@ -1709,7 +2130,24 @@ function bindStaticEvents() {
 
   // 複数まとめ招待画面（ゲスト用）
   on('btn-multi-guest-go-home', 'click', () => navigateToUrl(getBaseUrl()));
-  on('btn-multi-guest-refresh', 'click', () => loadBatchEventsAndRender());
+  on('btn-multi-guest-refresh', 'click', () => { if (state.isSubmitting) return; state.batchFormDirty = false; state.batchNameTouched = false; state.lastBatchRenderSig = ''; loadBatchEventsAndRender(); });
+  on('btn-multi-name-line', 'click', () => {
+    state.batchFormDirty = true;
+    state.batchNameTouched = true;
+    saveGuestNameMode('line');
+    applyGuestNameMode('multi', 'line');
+  });
+  on('btn-multi-name-custom', 'click', () => {
+    state.batchFormDirty = true;
+    state.batchNameTouched = true;
+    saveGuestNameMode('custom');
+    applyGuestNameMode('multi', 'custom', { focusInput: true });
+  });
+  on('multi-guest-name', 'input', (e) => {
+    state.batchFormDirty = true;
+    state.batchNameTouched = true;
+    state.batchCustomNameDraft = e.target.value;
+  });
   on('btn-multi-guest-submit', 'click', handleBatchGuestSubmit);
 
   // カレンダーモーダル
@@ -1738,6 +2176,11 @@ function bindStaticEvents() {
   on('cal-close', 'click', closeCalendarModal);
   on('calendar-modal', 'click', (e) => {
     if (e.target === $('calendar-modal')) closeCalendarModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('calendar-modal') && !$('calendar-modal').classList.contains('hidden')) {
+      closeCalendarModal();
+    }
   });
 
   on('btn-line-login', 'click', () => {
@@ -1773,6 +2216,11 @@ function bindStaticEvents() {
   });
   on('btn-multi-pick-multi', 'click', () => openMultiPickForContainer('multi'));
 
+  on('ev-admin-join', 'change', () => {
+    const wrap = $('admin-join-name-wrap');
+    if (wrap) wrap.classList.toggle('hidden', !$('ev-admin-join').checked);
+  });
+
   on('create-form', 'submit', handleCreateSubmit);
   on('btn-batch-line-share', 'click', handleBatchLineShare);
   on('btn-batch-url-copy', 'click', () => {
@@ -1781,15 +2229,40 @@ function bindStaticEvents() {
   });
 
   // ゲスト画面
-  on('btn-guest-refresh', 'click', () => loadEventAndRender());
+  on('btn-guest-refresh', 'click', () => { if (state.isSubmitting) return; state.guestFormDirty = false; state.guestNameTouched = false; state.lastEventRenderSig = ''; loadEventAndRender(); });
+  on('btn-guest-name-line', 'click', () => {
+    state.guestFormDirty = true;
+    state.guestNameTouched = true;
+    saveGuestNameMode('line');
+    applyGuestNameMode('single', 'line');
+  });
+  on('btn-guest-name-custom', 'click', () => {
+    state.guestFormDirty = true;
+    state.guestNameTouched = true;
+    saveGuestNameMode('custom');
+    applyGuestNameMode('single', 'custom', { focusInput: true });
+  });
+  on('guest-name', 'input', (e) => {
+    state.guestFormDirty = true;
+    state.guestNameTouched = true;
+    state.guestCustomNameDraft = e.target.value;
+  });
+  on('guest-condition-memo', 'input', () => { state.guestFormDirty = true; });
   on('guest-form', 'submit', handleGuestSubmit);
 
   // 幹事詳細画面
-  on('btn-admin-refresh', 'click', () => loadEventAndRender());
+  on('btn-admin-refresh', 'click', () => { if (state.isSubmitting) return; state.adminEditDirty = false; state.lastEventRenderSig = ''; loadEventAndRender(); });
+  ['admin-edit-title', 'admin-edit-capacity', 'admin-edit-location', 'admin-edit-fee', 'admin-edit-note'].forEach(id => {
+    on(id, 'input', () => { state.adminEditDirty = true; });
+  });
+  on('admin-edit-auto-close', 'change', () => { state.adminEditDirty = true; });
   on('btn-admin-line-share', 'click', handleAdminInviteSend);
   on('btn-copy-guest-url', 'click', () => copyToClipboard(buildGuestUrl(state.currentEventId), '招待用URLをコピーしました'));
   on('btn-copy-admin-url', 'click', () => copyToClipboard(buildAdminUrl(state.currentEventId, state.currentAdminKey), '幹事用URLをコピーしました'));
   on('btn-open-guest-preview', 'click', () => {
+    navigateToUrl(buildPreviewUrl(state.currentEventId, state.currentAdminKey));
+  });
+  on('btn-admin-self-answer', 'click', () => {
     navigateToUrl(buildPreviewUrl(state.currentEventId, state.currentAdminKey));
   });
 
@@ -1819,6 +2292,10 @@ function bindStaticEvents() {
   });
 
   on('btn-confirm-line-share', 'click', () => {
+    if (state.eventData?._isIncompleteStub) {
+      showToast('最新データを同期中です。少しお待ちください');
+      return;
+    }
     const msg = getCurrentNoticeMessage();
     if (!msg) return;
     const flexMsg = !state.confirmCustomEdited ? buildNoticeFlexMessage(getNoticeContext()) : null;
@@ -1826,12 +2303,17 @@ function bindStaticEvents() {
   });
 
   on('btn-confirm-copy', 'click', () => {
+    if (state.eventData?._isIncompleteStub) {
+      showToast('最新データを同期中です。少しお待ちください');
+      return;
+    }
     const msg = getCurrentNoticeMessage();
     if (msg) copyToClipboard(msg, '案内文をコピーしました');
   });
 
   // 詳細画面の日時編集
   on('btn-admin-add-date', 'click', () => {
+    state.adminEditDirty = true;
     const container = $('admin-edit-dates-rows');
     const t = getLastRowTime(container, '');
     addAdminEditDateRow({ id: '', date: getTodayStr(container.children.length + 1), time: '' }, true, t);
@@ -1845,6 +2327,7 @@ function bindStaticEvents() {
       let added = 0;
       pickedDates.forEach(dateStr => {
         if (existingSet.has(dateStr)) return;
+        state.adminEditDirty = true;
         addAdminEditDateRow({ id: '', date: dateStr, time: '' }, true, t);
         existingSet.add(dateStr);
         added++;
@@ -1877,15 +2360,16 @@ async function openHomeView(updateHistory = false, seq = null) {
   state.currentEventId = null;
   state.currentAdminKey = null;
   state.currentBatchIds = [];
-  if (updateHistory) window.history.replaceState({}, '', getBaseUrl());
+  if (updateHistory) { try { window.history.replaceState({}, '', getBaseUrl()); } catch {} }
   hideAllViews();
   setHeaderButtons('home');
   $('view-home').classList.remove('hidden');
 
   const cached = loadDashboardCache() || buildLocalSeedDashboard();
   if (cached) {
+    const hiddenSet = new Set(loadHiddenInvitedIds());
     state.dashboardEvents = cached.events;
-    state.invitedEvents = cached.invited_events;
+    state.invitedEvents = (cached.invited_events || []).filter(ev => !hiddenSet.has(ev.id));
     renderDashboardAll();
   }
   // 白幕ロードは一切出さず、常に裏側（ボタン表示のみ更新中）で最新化
@@ -1897,18 +2381,36 @@ async function handleImportAdminUrl() {
   const raw = ($('inp-import-admin-url')?.value || '').trim();
   if (!raw) { showToast('幹事用URLを貼り付けてください'); return; }
 
+  const urlTokenMatch = raw.match(/https?:\/\/[^\s"'<>()\[\]{}「」『』（）【】、。]+/);
+  const targetRaw = (urlTokenMatch ? urlTokenMatch[0] : raw.split(/\s+/)[0]).replace(/[.,;:!?」』）\]】、。]+$/, '');
   let id = '';
   let key = '';
+  let rawState = '';
   try {
-    const u = new URL(raw);
+    const u = new URL(targetRaw);
     id = u.searchParams.get('id') || '';
     key = u.searchParams.get('key') || '';
+    rawState = u.searchParams.get('liff.state') || '';
   } catch {
-    const qIdx = raw.indexOf('?');
+    const qIdx = targetRaw.indexOf('?');
     if (qIdx !== -1) {
-      const sub = new URLSearchParams(raw.slice(qIdx + 1));
+      const sub = new URLSearchParams(targetRaw.slice(qIdx + 1).split('#')[0]);
       id = sub.get('id') || '';
       key = sub.get('key') || '';
+      rawState = sub.get('liff.state') || '';
+    }
+  }
+  if ((!id || !key) && rawState) {
+    let decState = rawState;
+    if (!decState.includes('=') && decState.includes('%')) {
+      try { decState = decodeURIComponent(decState); } catch {}
+    }
+    const sqIdx = decState.indexOf('?');
+    const subStr = sqIdx !== -1 ? decState.slice(sqIdx + 1) : decState.replace(/^\/+/, '');
+    if (subStr.includes('=')) {
+      const sub = new URLSearchParams(subStr);
+      id = id || sub.get('id') || '';
+      key = key || sub.get('key') || '';
     }
   }
 
@@ -1917,48 +2419,54 @@ async function handleImportAdminUrl() {
     return;
   }
 
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
   showLoading('幹事URLを確認中...');
   try {
     const res = await apiGet({ action: 'get_event', id, key, ...getLineSyncFields() });
+    if (mySeq !== state.routeSeq) return;
     if (!res.ok || !res.is_admin) {
       alert('このURLでは幹事権限を確認できませんでした（削除済みかURLが誤っています）。');
       return;
     }
-    markLineNameSynced();
+    markLineNameSynced(res);
     addMyEventHistory({ ...res.event, admin_key: key });
+    saveEventCache(id, res);
     clearDashboardCache();
     $('inp-import-admin-url').value = '';
     showToast(`「${res.event.title}」を一覧に追加しました`);
-    await loadDashboard();
+    hideLoading();
+    await loadDashboard(true, mySeq);
   } catch (err) {
-    alert('取り込みエラー: ' + err.message);
+    if (mySeq === state.routeSeq) {
+      alert('取り込みエラー: ' + err.message);
+    }
   } finally {
     state.isSubmitting = false;
-    hideLoading();
+    if (mySeq === state.routeSeq) {
+      hideLoading();
+    }
   }
 }
 
 async function fetchDashboardWithFallback(bodyObj) {
-  const slimLocal = (bodyObj.local_items || []).slice(0, 15);
-  const slimInvited = (bodyObj.invited_ids || []).slice(0, 15);
-  const slimRespMap = getScopedResponseMap(slimInvited);
+  const localItems = bodyObj.local_items || [];
+  const invitedIds = bodyObj.invited_ids || [];
+  const respMap = bodyObj.my_response_map || {};
   const compactPayload = JSON.stringify({
     line_uid: bodyObj.line_uid,
     line_name: bodyObj.line_name || '',
     sync_line_name: bodyObj.sync_line_name || false,
-    local_items: slimLocal,
-    invited_ids: slimInvited,
-    my_response_map: slimRespMap
+    local_items: localItems,
+    invited_ids: invitedIds,
+    my_response_map: respMap
   });
 
-  // URL長が安全な場合は高速なGETを優先し、長い場合や失敗時はPOSTにフォールバック
-  if (compactPayload.length <= 1600) {
+  // URLエンコード後の実際のクエリ長が安全な場合のみ高速なGETを優先、超過時は全件POSTへフォールバック
+  const getParams = { action: 'list_admin_dashboard', payload: compactPayload };
+  if (new URLSearchParams(getParams).toString().length <= 1800) {
     try {
-      const getRes = await apiGet({
-        action: 'list_admin_dashboard',
-        payload: compactPayload
-      });
+      const getRes = await apiGet(getParams);
       if (getRes && getRes.ok) return getRes;
     } catch {}
   }
@@ -1976,10 +2484,20 @@ async function loadDashboard(silent = false, seq = null) {
 
   const localEvents = loadLocalMyEvents();
   const localItems = localEvents.map(e => ({ id: e.id, admin_key: e.admin_key }));
-  const invitedIds = loadInvitedEventIds();
-  const myResponseMap = loadMyResponseMap();
+  const hiddenSet = new Set(loadHiddenInvitedIds());
+  const invitedIds = loadInvitedEventIds().filter(id => !hiddenSet.has(id));
+  const fullResponseMap = loadMyResponseMap();
+  const myResponseMap = {};
+  Object.keys(fullResponseMap).forEach(evId => {
+    if (!hiddenSet.has(evId)) myResponseMap[evId] = fullResponseMap[evId];
+  });
 
+  const refreshBtn = $('btn-home-refresh');
   if (!state.lineProfile && localItems.length === 0 && invitedIds.length === 0 && Object.keys(myResponseMap).length === 0) {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = '最新に更新';
+    }
     state.dashboardEvents = [];
     state.invitedEvents = [];
     state.selectedDashIds.clear();
@@ -1988,7 +2506,6 @@ async function loadDashboard(silent = false, seq = null) {
     return;
   }
 
-  const refreshBtn = $('btn-home-refresh');
   if (silent) {
     if (refreshBtn) {
       refreshBtn.disabled = true;
@@ -2008,20 +2525,29 @@ async function loadDashboard(silent = false, seq = null) {
       invited_ids: invitedIds,
       my_response_map: myResponseMap
     });
-    markLineNameSynced();
+    markLineNameSynced(res);
 
     if (Array.isArray(res.missing_ids) && res.missing_ids.length > 0) {
       const missingSet = new Set(res.missing_ids);
-      saveLocalMyEvents(localEvents.filter(e => !missingSet.has(e.id)));
+      saveLocalMyEvents(loadLocalMyEvents().filter(e => !missingSet.has(e.id)));
+      pruneMyResponseIds(res.missing_ids);
     }
     if (Array.isArray(res.missing_invited_ids) && res.missing_invited_ids.length > 0) {
       const missingInvSet = new Set(res.missing_invited_ids);
-      saveInvitedEventIds(invitedIds.filter(id => !missingInvSet.has(id)));
+      saveInvitedEventIds(loadInvitedEventIds().filter(id => !missingInvSet.has(id)));
+      pruneMyResponseIds(res.missing_invited_ids);
+      unhideInvitedEventIds(res.missing_invited_ids);
     }
 
     if (mySeq !== state.routeSeq) return;
-    state.dashboardEvents = Array.isArray(res.events) ? res.events : [];
-    state.invitedEvents = Array.isArray(res.invited_events) ? res.invited_events : [];
+    const latestHiddenSet = new Set(loadHiddenInvitedIds());
+    const nextEvents = Array.isArray(res.events) ? res.events : [];
+    const nextInvited = (Array.isArray(res.invited_events) ? res.invited_events : [])
+      .filter(ev => !latestHiddenSet.has(ev.id));
+    const nextSig = JSON.stringify({ e: nextEvents, i: nextInvited, f: state.activeFilter });
+
+    state.dashboardEvents = nextEvents;
+    state.invitedEvents = nextInvited;
     saveDashboardCache(state.dashboardEvents, state.invitedEvents);
 
     const validIdSet = new Set(state.dashboardEvents.map(e => e.id));
@@ -2029,21 +2555,27 @@ async function loadDashboard(silent = false, seq = null) {
       if (!validIdSet.has(id)) state.selectedDashIds.delete(id);
     });
 
-    renderDashboardAll();
+    // すでに画面表示中のデータと完全一致していればDOM再構築をスキップ（軽量化＆チラつきゼロ）
+    if (nextSig !== state.lastDashRenderSig) {
+      renderDashboardAll();
+    }
   } catch (err) {
+    if (mySeq !== state.routeSeq) return;
     if (errBanner && errText) {
       errText.textContent = `詳細：${err.message}`;
       errBanner.classList.remove('hidden');
     }
     renderDashboardAll();
   } finally {
-    if (silent) {
-      if (refreshBtn) {
-        refreshBtn.disabled = false;
-        refreshBtn.textContent = '最新に更新';
+    if (mySeq === state.routeSeq) {
+      if (silent) {
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = '最新に更新';
+        }
+      } else {
+        hideLoading();
       }
-    } else {
-      hideLoading();
     }
   }
 }
@@ -2064,6 +2596,11 @@ function updateFilterCounts() {
 }
 
 function renderDashboardAll() {
+  state.lastDashRenderSig = JSON.stringify({
+    e: state.dashboardEvents,
+    i: state.invitedEvents,
+    f: state.activeFilter
+  });
   updateFilterCounts();
   renderInvitedDashboardList();
   renderAdminDashboardList();
@@ -2160,6 +2697,10 @@ async function handleDashBatchLineShare() {
     showToast(`同時招待は最大${MAX_BATCH_INVITE}件まで選択できます`);
     return;
   }
+  if (targets.some(ev => ev._isSeed)) {
+    showToast('最新データを同期中です。少しお待ちください');
+    return;
+  }
 
   const alreadySent = targets.filter(ev => (ev.invited_count || 0) > 0);
   if (alreadySent.length > 0) {
@@ -2180,7 +2721,7 @@ async function handleDashBatchLineShare() {
     saveDashboardCache(state.dashboardEvents, state.invitedEvents);
     recordBatchInviteBackground(targets);
     state.selectedDashIds.clear();
-    renderAdminDashboardList();
+    renderDashboardAll();
   };
 
   if (canUseShareTargetPicker()) {
@@ -2228,7 +2769,7 @@ function renderInvitedDashboardList() {
 
   wrap.classList.remove('hidden');
   filterEmpty.classList.add('hidden');
-  tbody.innerHTML = '';
+  const invFrag = document.createDocumentFragment();
 
   const markMap = {
     ok: { text: '◯ 参加', cls: 'ok' },
@@ -2300,7 +2841,7 @@ function renderInvitedDashboardList() {
       <td class="col-members">${myAnsHtml}</td>
       <td class="col-action">
         <div class="dash-action-cell">
-          <a href="${guestUrl}" class="btn btn-primary btn-sm">${ev.my_answers ? '確認・変更' : '回答する'}</a>
+          <a href="${escapeHtml(guestUrl)}" class="btn btn-primary btn-sm">${ev.my_answers ? '確認・変更' : '回答する'}</a>
           <button type="button" class="btn btn-secondary btn-sm btn-inv-hide">非表示</button>
         </div>
       </td>
@@ -2311,14 +2852,17 @@ function renderInvitedDashboardList() {
       navigateToUrl(guestUrl);
     });
     tr.querySelector('.btn-inv-hide').addEventListener('click', () => {
+      addHiddenInvitedEventId(ev.id);
       removeInvitedEventHistory(ev.id);
       saveDashboardCache(state.dashboardEvents, state.invitedEvents);
       renderDashboardAll();
       showToast('招待一覧から非表示にしました');
     });
 
-    tbody.appendChild(tr);
+    invFrag.appendChild(tr);
   });
+  tbody.innerHTML = '';
+  tbody.appendChild(invFrag);
 }
 
 function renderAdminDashboardList() {
@@ -2353,7 +2897,7 @@ function renderAdminDashboardList() {
 
   filterEmpty.classList.add('hidden');
   tableWrap.classList.remove('hidden');
-  tbody.innerHTML = '';
+  const admFrag = document.createDocumentFragment();
 
   filtered.forEach(ev => {
     const adminUrl = buildAdminUrl(ev.id, ev.admin_key);
@@ -2407,7 +2951,9 @@ function renderAdminDashboardList() {
         : '<span class="member-none">参加者はまだいません</span>';
     } else {
       const bestOk = dates.reduce((max, d) => Math.max(max, ev.counts?.[d.id]?.ok || 0), 0);
-      countHtml = `
+      countHtml = ev._isSeed
+        ? `<div class="dash-count-main">定員 ${ev.capacity}名</div><div class="dash-count-sub"><span class="sync-pill"><span class="sync-dot"></span>人数取得中</span></div>`
+        : `
         <div class="dash-count-main">回答 ${ev.total_respondents}名</div>
         <div class="dash-count-sub"><span>最多◯ ${bestOk}/${ev.capacity}名</span></div>
       `;
@@ -2444,7 +2990,7 @@ function renderAdminDashboardList() {
       <td class="col-members">${membersHtml}</td>
       <td class="col-action">
         <div class="dash-action-cell">
-          <a href="${adminUrl}" class="btn btn-primary btn-sm">詳細</a>
+          <a href="${escapeHtml(adminUrl)}" class="btn btn-primary btn-sm">詳細</a>
           <button type="button" class="btn btn-danger-outline btn-sm btn-dash-del">削除</button>
         </div>
       </td>
@@ -2475,8 +3021,10 @@ function renderAdminDashboardList() {
       handleDeleteEventByIds(ev.id, ev.admin_key, ev.title, false);
     });
 
-    tbody.appendChild(tr);
+    admFrag.appendChild(tr);
   });
+  tbody.innerHTML = '';
+  tbody.appendChild(admFrag);
 
   updateDashBatchBar();
 }
@@ -2488,7 +3036,8 @@ function openCreateView(updateHistory = false) {
   state.currentEventId = null;
   state.currentAdminKey = null;
   state.currentBatchIds = [];
-  if (updateHistory) window.history.replaceState({}, '', `${getBaseUrl()}?view=create`);
+  state.lastCreated = [];
+  if (updateHistory) { try { window.history.replaceState({}, '', `${getBaseUrl()}?view=create`); } catch {} }
 
   hideAllViews();
   setHeaderButtons('create');
@@ -2497,6 +3046,14 @@ function openCreateView(updateHistory = false) {
   $('create-form').reset();
   $('ev-capacity').value = '4';
   $('ev-auto-close').checked = true;
+  const adminJoinChk = $('ev-admin-join');
+  const adminJoinWrap = $('admin-join-name-wrap');
+  const adminJoinInp = $('ev-admin-join-name');
+  if (adminJoinChk) adminJoinChk.checked = true;
+  if (adminJoinWrap) adminJoinWrap.classList.remove('hidden');
+  if (adminJoinInp) {
+    adminJoinInp.value = state.lineProfile?.displayName || safeStorageGet(STORAGE_GUEST_NAME);
+  }
   setCreateMode('single');
 
   renderLocationHistoryChips();
@@ -2598,7 +3155,7 @@ function addMultiDateRow(defaultDate = '', sh = '13', sm = '00', eh = '', em = '
   renumberRows(container, '候補');
 }
 
-function bindDatePickerToRow(rowEl) {
+function bindDatePickerToRow(rowEl, onPick = null) {
   const hiddenInp = rowEl.querySelector('.inp-date');
   const btn = rowEl.querySelector('.date-picker-btn');
   const textSpan = rowEl.querySelector('.date-picker-text');
@@ -2606,6 +3163,7 @@ function bindDatePickerToRow(rowEl) {
     openCalendarSingle(hiddenInp.value, (pickedStr) => {
       hiddenInp.value = pickedStr;
       textSpan.textContent = formatDateButtonLabel(pickedStr);
+      if (typeof onPick === 'function') onPick(pickedStr);
     });
   });
 }
@@ -2624,8 +3182,11 @@ async function handleCreateSubmit(e) {
   const baseTitle = $('ev-title').value.trim();
   const baseLocation = $('ev-location').value.trim();
   const fee = ($('ev-fee')?.value || '').trim();
-  const capacity = Number($('ev-capacity').value) || 4;
+  const capacity = Math.max(1, Math.min(99, Math.round(Number($('ev-capacity').value)) || 4));
   const autoClose = $('ev-auto-close').checked;
+  const adminJoin = $('ev-admin-join') ? $('ev-admin-join').checked : true;
+  const rawAdminJoinName = ($('ev-admin-join-name')?.value || '').trim();
+  const adminJoinName = rawAdminJoinName || state.lineProfile?.displayName || '幹事';
   const note = $('ev-note').value.trim();
 
   if (!baseTitle) { showToast('イベント名を入力してください'); return; }
@@ -2676,8 +3237,13 @@ async function handleCreateSubmit(e) {
   }
 
   if (eventsPayload.length === 0) { showToast('有効な日程を選択してください'); return; }
+  if (eventsPayload.length > MAX_CREATE_EVENTS) {
+    showToast(`一度に作成できるイベントは最大${MAX_CREATE_EVENTS}件までです（現在${eventsPayload.length}件）`);
+    return;
+  }
 
   const submitBtn = $('btn-create-submit');
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
   if (submitBtn) submitBtn.disabled = true;
   showLoading('イベントを作成中...');
@@ -2687,24 +3253,61 @@ async function handleCreateSubmit(e) {
       action: 'create_events',
       admin_line_id: state.lineProfile?.userId || '',
       admin_name: state.lineProfile?.displayName || '',
+      admin_join: adminJoin,
+      admin_join_name: adminJoin ? adminJoinName : '',
       events: eventsPayload
     });
     if (!res.ok) throw new Error(res.error || '作成に失敗しました');
 
+    const curLineDisplayName = String(state.lineProfile?.displayName || '').trim();
+    if (adminJoin && rawAdminJoinName && !isSameLineName(rawAdminJoinName, curLineDisplayName)) {
+      try { localStorage.setItem(STORAGE_GUEST_NAME, rawAdminJoinName); } catch {}
+    }
+    if (res.response_ids) {
+      setMyResponseIdsBulk(res.response_ids);
+    }
+
     locationsToSave.forEach(loc => saveLocationToHistory(loc));
     state.lastCreated = (res.created || []).map(ev => ({ ...ev, _sentLog: [] }));
-    state.lastCreated.forEach(ev => addMyEventHistory(ev));
-    clearDashboardCache();
+    state.lastCreated.forEach(ev => {
+      addMyEventHistory(ev);
+      // 作成直後に「詳細を開く」を押した際も0msで初期参加状態を表示できるようキャッシュ保存
+      const dates = Array.isArray(ev.dates) ? ev.dates : [];
+      const initResponses = ev.admin_response ? [Object.assign({}, ev.admin_response, { is_mine: true })] : [];
+      const initCounts = {};
+      dates.forEach(d => {
+        initCounts[d.id] = { ok: ev.admin_response ? 1 : 0, maybe: 0, ng: 0 };
+      });
+      saveEventCache(ev.id, {
+        ok: true,
+        is_admin: true,
+        admin_key: ev.admin_key,
+        event: ev,
+        counts: initCounts,
+        total_respondents: initResponses.length,
+        responses: initResponses,
+        invited_memo: []
+      });
+    });
+    prependEventsToDashboardCache(state.lastCreated);
 
-    renderCreatedResults(state.lastCreated);
     showToast(`${state.lastCreated.length}件のイベントを作成しました`);
-    $('create-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (mySeq === state.routeSeq) {
+      renderCreatedResults(state.lastCreated);
+      $('create-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (!$('view-home').classList.contains('hidden')) {
+      renderDashboardAll();
+    }
   } catch (err) {
-    alert('作成エラー: ' + err.message);
+    if (mySeq === state.routeSeq) {
+      alert('作成エラー: ' + err.message);
+    }
   } finally {
     state.isSubmitting = false;
     if (submitBtn) submitBtn.disabled = false;
-    hideLoading();
+    if (mySeq === state.routeSeq) {
+      hideLoading();
+    }
   }
 }
 
@@ -2749,7 +3352,7 @@ function renderCreatedResults(createdList) {
         ${escapeHtml(dateDesc)}${ev.location ? ' ／ ' + escapeHtml(ev.location) : ''}${ev.fee ? ' ／ ' + escapeHtml(ev.fee) : ''} ／ 定員${ev.capacity}名
       </div>
       <div class="created-actions">
-        <a href="${adminUrl}" class="btn btn-primary btn-sm">詳細を開く</a>
+        <a href="${escapeHtml(adminUrl)}" class="btn btn-primary btn-sm">詳細を開く</a>
         <button type="button" class="btn btn-line btn-sm btn-send-line">LINEで招待を送る</button>
         <button type="button" class="btn btn-secondary btn-sm btn-copy-guest">招待URLコピー</button>
       </div>
@@ -2767,6 +3370,12 @@ function renderCreatedResults(createdList) {
       const recordSent = () => {
         const nowIso = new Date().toISOString();
         ev._sentLog.unshift({ sent_at: nowIso });
+        const cachedEv = loadEventCache(ev.id);
+        if (cachedEv) {
+          cachedEv.invited_memo = ev._sentLog.slice(0, 30);
+          saveEventCache(ev.id, cachedEv);
+        }
+        incrementInviteCountInDashboardCache(ev.id);
         recordInviteLogBackground(ev.id, ev.admin_key, nowIso);
       };
       if (canUseShareTargetPicker()) {
@@ -2797,7 +3406,15 @@ async function handleBatchLineShare() {
 
   const recordAllSent = () => {
     const nowIso = new Date().toISOString();
-    state.lastCreated.forEach(ev => { ev._sentLog.unshift({ sent_at: nowIso }); });
+    state.lastCreated.forEach(ev => {
+      ev._sentLog.unshift({ sent_at: nowIso });
+      const cachedEv = loadEventCache(ev.id);
+      if (cachedEv) {
+        cachedEv.invited_memo = ev._sentLog.slice(0, 30);
+        saveEventCache(ev.id, cachedEv);
+      }
+      incrementInviteCountInDashboardCache(ev.id);
+    });
     recordBatchInviteBackground(state.lastCreated);
   };
 
@@ -2815,19 +3432,39 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
   const label = title ? `「${title}」` : 'このイベント';
   if (!confirm(`${label}を削除します。よろしいですか？`)) return;
 
+  const prevLocalItem = loadLocalMyEvents().find(e => e.id === eventId) || null;
+  const dashLoadedInMemory = state.dashboardEvents.length > 0 || state.invitedEvents.length > 0;
+  const mySeq = ++state.routeSeq;
   state.deletingEventIds.add(eventId);
-  state.routeSeq++;
+
+  // 詳細画面のURL直開き・リロード直後などメモリ上に一覧未読込の場合は、キャッシュから他イベントを復元してから対象だけ除外
+  if (!dashLoadedInMemory) {
+    const cachedDash = loadDashboardCache() || buildLocalSeedDashboard();
+    if (cachedDash) {
+      const hiddenSet = new Set(loadHiddenInvitedIds());
+      state.dashboardEvents = (cachedDash.events || []).filter(e => e.id !== eventId);
+      state.invitedEvents = (cachedDash.invited_events || []).filter(ev => ev.id !== eventId && !hiddenSet.has(ev.id));
+    }
+  }
 
   // 楽観的UI更新：確認OKの瞬間に一覧から消し、白幕ロードなしで即時遷移
   removeMyEventHistory(eventId);
   clearEventCache(eventId);
-  saveDashboardCache(state.dashboardEvents, state.invitedEvents);
+  if (dashLoadedInMemory || loadDashboardCache()) {
+    saveDashboardCache(state.dashboardEvents, state.invitedEvents);
+  }
   showToast('イベントを削除しました');
 
   if (redirectAfter) {
-    window.history.replaceState({}, '', getBaseUrl());
+    try { window.history.replaceState({}, '', getBaseUrl()); } catch {}
     state.currentEventId = null;
     state.currentAdminKey = null;
+    state.eventData = null;
+    state.adminEditDirty = false;
+    state.guestFormDirty = false;
+    state.confirmCustomEdited = false;
+    state.lastConfirmEventId = null;
+    state.lastEventRenderSig = '';
     hideAllViews();
     setHeaderButtons('home');
     $('view-home').classList.remove('hidden');
@@ -2844,8 +3481,24 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
       line_user_id: state.lineProfile?.userId || ''
     });
     if (!res.ok) throw new Error(res.error || '削除に失敗しました');
+    // 削除確定後にローカルの招待・回答ID紐付けも後片付け
+    removeInvitedEventHistory(eventId);
+    unhideInvitedEventIds(eventId);
+    pruneMyResponseIds(eventId);
+    // URL直開きからの削除で一覧が未同期だった場合は削除完了後に裏で最新一覧を取得
+    if (redirectAfter && !dashLoadedInMemory && mySeq === state.routeSeq && !$('view-home').classList.contains('hidden')) {
+      loadDashboard(true, mySeq);
+    }
   } catch (err) {
-    alert('削除エラー（再読み込みして確認してください）: ' + err.message);
+    // 削除失敗時はローカル幹事履歴(admin_key)を復元してから最新一覧を再取得
+    if (prevLocalItem) {
+      addMyEventHistory(prevLocalItem);
+    }
+    clearDashboardCache();
+    alert('削除エラー（最新の一覧を再読み込みします）: ' + err.message);
+    if (!$('view-home').classList.contains('hidden')) {
+      loadDashboard(true);
+    }
   } finally {
     state.deletingEventIds.delete(eventId);
   }
@@ -2857,9 +3510,11 @@ async function handleDeleteEventByIds(eventId, adminKey, title, redirectAfter) {
 function buildSyntheticPayloadFromDashboard(evId) {
   if (!evId || state.forcePreview) return null;
   let dashEv = state.dashboardEvents.find(e => e.id === evId);
+  let fromLocalSeed = Boolean(dashEv && dashEv._isSeed);
   if (!dashEv) {
     const localEv = loadLocalMyEvents().find(e => e.id === evId);
     if (localEv) {
+      fromLocalSeed = true;
       dashEv = Object.assign({}, localEv, {
         is_closed: false,
         auto_close: true,
@@ -2867,7 +3522,8 @@ function buildSyntheticPayloadFromDashboard(evId) {
         counts: {},
         date_members: {},
         total_respondents: 0,
-        invited_count: 0
+        invited_count: 0,
+        _isSeed: true
       });
     }
   }
@@ -2908,20 +3564,66 @@ function buildSyntheticPayloadFromDashboard(evId) {
     total_respondents: dashEv.total_respondents || responses.length,
     responses,
     invited_memo: new Array(dashEv.invited_count || 0).fill({ sent_at: '' }),
-    _isPreviewStub: true
+    _isPreviewStub: true,
+    _isIncompleteStub: fromLocalSeed
+  };
+}
+
+function buildPreviewPayloadFromAdminCache(evId) {
+  const src =
+    (state.eventData && state.eventData.is_admin && state.eventData.event?.id === evId ? state.eventData : null) ||
+    loadEventCache(evId);
+  if (!src || !src.event || src._isIncompleteStub) return null;
+
+  const responses = Array.isArray(src.responses) ? src.responses : [];
+  const lineUid = state.lineProfile?.userId || '';
+  const myRid = getMyResponseId(evId);
+  const mine =
+    responses.find(r => r.is_mine === true) ||
+    (lineUid && responses.find(r => r.line_user_id && r.line_user_id === lineUid)) ||
+    (myRid && responses.find(r => r.response_id === myRid && (!lineUid || !r.line_user_id || r.line_user_id === lineUid))) ||
+    null;
+
+  return {
+    ok: true,
+    is_admin: false,
+    event: src.event,
+    counts: src.counts || {},
+    total_respondents: src.total_respondents || responses.length,
+    my_response: mine ? {
+      response_id: mine.response_id,
+      name: mine.name,
+      answers: mine.answers,
+      condition_memo: mine.condition_memo,
+      updated_at: mine.updated_at
+    } : null
   };
 }
 
 async function loadEventAndRender(forceSpinner = false, seq = null) {
   const mySeq = seq !== null ? seq : state.routeSeq;
+  const targetEventId = state.currentEventId;
+  const wasPreview = state.forcePreview;
   // キャッシュまたはダッシュボードのメモリデータがあれば0msで即表示し、裏で最新化
-  const cached = !state.forcePreview ? loadEventCache(state.currentEventId) : null;
-  const stub = !cached ? buildSyntheticPayloadFromDashboard(state.currentEventId) : null;
+  const cached = wasPreview
+    ? buildPreviewPayloadFromAdminCache(targetEventId)
+    : loadEventCache(targetEventId);
+  const stub = !cached ? buildSyntheticPayloadFromDashboard(targetEventId) : null;
   const instantData = cached || stub;
   const useSilent = Boolean(instantData) && !forceSpinner;
 
-  if (instantData) {
+  if (useSilent) {
     state.eventData = instantData;
+    if (!instantData._isPreviewStub) {
+      state.lastEventRenderSig = JSON.stringify({
+        is_admin: instantData.is_admin,
+        event: instantData.event,
+        counts: instantData.counts,
+        responses: instantData.responses || null,
+        my_response: instantData.my_response || null,
+        invited_memo: instantData.invited_memo || null
+      });
+    }
     if (instantData.is_admin) {
       if (instantData.admin_key) state.currentAdminKey = instantData.admin_key;
       state.invitedHistory = Array.isArray(instantData.invited_memo) ? instantData.invited_memo : [];
@@ -2942,45 +3644,104 @@ async function loadEventAndRender(forceSpinner = false, seq = null) {
   }
 
   try {
-    const params = { action: 'get_event', id: state.currentEventId, ...getLineSyncFields() };
+    const params = { action: 'get_event', id: targetEventId, ...getLineSyncFields() };
     if (state.currentAdminKey) params.key = state.currentAdminKey;
-    if (state.forcePreview) params.preview = '1';
+    if (wasPreview) params.preview = '1';
 
-    const myRid = getMyResponseId(state.currentEventId);
+    const myRid = getMyResponseId(targetEventId);
     if (myRid) params.my_rid = myRid;
 
     const res = await apiGet(params);
+    if (mySeq !== state.routeSeq) return;
+
     if (!res.ok) {
-      if (!useSilent) showErrorView(res.error || 'イベントの読み込みに失敗しました。');
-      else showToast(res.error || '最新情報の取得に失敗しました');
+      const errMsg = res.error || 'イベントの読み込みに失敗しました。';
+      const isNotFound = errMsg.includes('見つかりません');
+      if (isNotFound && targetEventId) {
+        clearEventCache(targetEventId);
+        removeMyEventHistory(targetEventId);
+        removeInvitedEventHistory(targetEventId);
+        unhideInvitedEventIds(targetEventId);
+        pruneMyResponseIds(targetEventId);
+        clearDashboardCache();
+        showErrorView(errMsg);
+      } else if (!useSilent) {
+        showErrorView(errMsg);
+      } else {
+        showToast(errMsg);
+      }
       return;
     }
-    if (mySeq !== state.routeSeq) return;
-    markLineNameSynced();
+    markLineNameSynced(res);
 
+    const evSig = JSON.stringify({
+      is_admin: res.is_admin,
+      event: res.event,
+      counts: res.counts,
+      responses: res.responses || null,
+      my_response: res.my_response || null,
+      invited_memo: res.invited_memo || null
+    });
+    const prevEventDates = Array.isArray(state.eventData?.event?.dates) ? state.eventData.event.dates : [];
+    const wasStub = Boolean(state.eventData && state.eventData._isPreviewStub);
     state.eventData = res;
-    if (!state.forcePreview) saveEventCache(state.currentEventId, res);
+    if (!wasPreview) saveEventCache(targetEventId, res);
 
     if (res.is_admin) {
       if (res.admin_key) state.currentAdminKey = res.admin_key;
       state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
-      renderAdminView(res);
+      if (!wasStub && evSig === state.lastEventRenderSig) return;
+      state.lastEventRenderSig = evSig;
+      renderAdminView(res, { preserveEditForm: state.adminEditDirty });
     } else {
-      if (!state.forcePreview) addInvitedEventHistory(res.event.id);
+      if (!wasPreview) addInvitedEventHistory(res.event.id);
+      if (evSig === state.lastEventRenderSig) return;
+      state.lastEventRenderSig = evSig;
+      if (state.guestFormDirty) {
+        // ゲストが入力中の場合は入力欄・選択状態を保護しつつ、イベント情報と最新の空き状況・満員・締切状態だけ反映
+        const nextDates = Array.isArray(res.event.dates) ? res.event.dates : [];
+        const datesChanged = JSON.stringify(prevEventDates) !== JSON.stringify(nextDates);
+        const prevDateIdSet = new Set(prevEventDates.map(d => d.id));
+        const hasNewDate = nextDates.some(d => !prevDateIdSet.has(d.id));
+        $('guest-title').textContent = res.event.title;
+        renderEventMeta($('guest-meta'), $('guest-note-box'), res.event);
+        renderGuestCalendarCard(res.event, res.my_response);
+        if (datesChanged) {
+          const validDateIds = new Set(nextDates.map(d => d.id));
+          Object.keys(state.guestAnswers).forEach(k => {
+            if (!validDateIds.has(k)) delete state.guestAnswers[k];
+          });
+          renderGuestChoiceInputs(res.event, res.counts, res.my_response);
+          if (hasNewDate) {
+            showToast('候補日が追加されました。追加分も選択してください');
+          }
+        }
+        renderGuestStatusSummary(res.event, res.counts, res.my_response);
+        return;
+      }
       renderGuestView(res);
     }
   } catch (err) {
+    if (mySeq !== state.routeSeq) return;
     if (!useSilent) {
       showErrorView('サーバーと通信できませんでした: ' + err.message);
+    } else {
+      if (state.eventData?._isIncompleteStub) {
+        const saveBtnEl = $('btn-admin-save-settings');
+        if (saveBtnEl) saveBtnEl.textContent = '同期失敗（最新に更新を押してください）';
+      }
+      showToast('最新データの同期に失敗しました。「最新に更新」で再試行してください');
     }
   } finally {
-    if (useSilent) {
-      if (refreshBtn) {
-        refreshBtn.disabled = false;
-        refreshBtn.textContent = '最新に更新';
+    if (mySeq === state.routeSeq) {
+      if (useSilent) {
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = '最新に更新';
+        }
+      } else {
+        hideLoading();
       }
-    } else {
-      hideLoading();
     }
   }
 }
@@ -2990,12 +3751,10 @@ async function loadEventAndRender(forceSpinner = false, seq = null) {
 ===================================================== */
 async function fetchBatchEventsWithFallback(bodyObj) {
   const serialized = JSON.stringify(bodyObj);
-  if (serialized.length <= 1600) {
+  const getParams = { action: 'get_events_batch', payload: serialized };
+  if (new URLSearchParams(getParams).toString().length <= 1800) {
     try {
-      const getRes = await apiGet({
-        action: 'get_events_batch',
-        payload: serialized
-      });
+      const getRes = await apiGet(getParams);
       if (getRes && getRes.ok) return getRes;
     } catch {}
   }
@@ -3021,6 +3780,7 @@ async function loadBatchEventsAndRender(seq = null) {
 
   if (useSilent) {
     state.batchGuestItems = cachedBatch.items;
+    state.lastBatchRenderSig = JSON.stringify({ i: cachedBatch.items, m: cachedBatch.missing_ids || [] });
     renderBatchGuestView(cachedBatch.items, cachedBatch.missing_ids || []);
   }
 
@@ -3044,39 +3804,80 @@ async function loadBatchEventsAndRender(seq = null) {
       my_response_map: getScopedResponseMap(state.currentBatchIds)
     });
     if (mySeq !== state.routeSeq) return;
-    markLineNameSynced();
+    markLineNameSynced(res);
 
     const items = Array.isArray(res.items) ? res.items : [];
     if (items.length === 0) {
-      if (!useSilent) {
-        showErrorView('招待されたイベントが見つかりませんでした（削除されたか、開催から7日経過し自動削除されました）。');
-      }
+      clearBatchCache(state.currentBatchIds);
+      pruneMyResponseIds(state.currentBatchIds);
+      unhideInvitedEventIds(state.currentBatchIds);
+      showErrorView('招待されたイベントが見つかりませんでした（削除されたか、開催から7日経過し自動削除されました）。');
       return;
+    }
+    if (Array.isArray(res.missing_ids) && res.missing_ids.length > 0) {
+      pruneMyResponseIds(res.missing_ids);
+      unhideInvitedEventIds(res.missing_ids);
     }
 
     if (items.length === 1) {
+      const singlePayload = {
+        ok: true,
+        is_admin: false,
+        event: items[0].event,
+        counts: items[0].counts,
+        total_respondents: items[0].total_respondents,
+        my_response: items[0].my_response || null
+      };
+      clearBatchCache(state.currentBatchIds);
       state.currentBatchIds = [];
+      state.batchFormDirty = false;
+      state.batchNameTouched = false;
       state.currentEventId = items[0].event.id;
-      await loadEventAndRender(false, mySeq);
+      state.eventData = singlePayload;
+      state.lastEventRenderSig = JSON.stringify({
+        is_admin: false,
+        event: singlePayload.event,
+        counts: singlePayload.counts,
+        responses: null,
+        my_response: singlePayload.my_response,
+        invited_memo: null
+      });
+      try {
+        window.history.replaceState({}, '', `${getBaseUrl()}?id=${encodeURIComponent(state.currentEventId)}`);
+      } catch {}
+      saveEventCache(state.currentEventId, singlePayload);
+      addInvitedEventHistory(state.currentEventId);
+      renderGuestView(singlePayload);
       return;
     }
 
     saveBatchCache(state.currentBatchIds, res);
-    state.batchGuestItems = items;
     addInvitedEventHistoryBulk(items.map(it => it.event.id));
-    renderBatchGuestView(items, res.missing_ids || []);
+    const batchSig = JSON.stringify({ i: items, m: res.missing_ids || [] });
+    if (!state.batchFormDirty) {
+      state.batchGuestItems = items;
+      if (batchSig !== state.lastBatchRenderSig) {
+        state.lastBatchRenderSig = batchSig;
+        renderBatchGuestView(items, res.missing_ids || []);
+      }
+    }
   } catch (err) {
+    if (mySeq !== state.routeSeq) return;
     if (!useSilent) {
       showErrorView('イベント情報の読み込みに失敗しました: ' + err.message);
+    } else {
+      showToast('最新データの同期に失敗しました。「最新に更新」で再試行してください');
     }
   } finally {
-    if (useSilent) {
-      if (refreshBtn) {
-        refreshBtn.disabled = false;
-        refreshBtn.textContent = '最新に更新';
+    if (mySeq === state.routeSeq) {
+      if (useSilent) {
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = '最新に更新';
+        }
+      } else {
+        hideLoading();
       }
-    } else {
-      hideLoading();
     }
   }
 }
@@ -3085,6 +3886,7 @@ function renderBatchGuestView(items, missingIds) {
   hideAllViews();
   setHeaderButtons('guest');
   $('view-guest-multi').classList.remove('hidden');
+  if ($('btn-multi-guest-refresh')) { $('btn-multi-guest-refresh').disabled = false; $('btn-multi-guest-refresh').textContent = '最新に更新'; }
 
   $('multi-guest-count-badge').textContent = `${items.length}件`;
 
@@ -3102,17 +3904,9 @@ function renderBatchGuestView(items, missingIds) {
     missingBanner.classList.add('hidden');
   }
 
-  // 共通の名前欄（既回答名 > LINE最新名 > ローカル記憶名）
+  // 共通の名前欄（LINE名／手入力 切替対応）
   const existingAnsweredName = items.find(it => it.my_response?.name)?.my_response?.name || '';
-  const nameInput = $('multi-guest-name');
-  if (existingAnsweredName) {
-    nameInput.value = existingAnsweredName;
-  } else if (!nameInput.value.trim()) {
-    nameInput.value =
-      state.lineProfile?.displayName ||
-      localStorage.getItem(STORAGE_GUEST_NAME) ||
-      '';
-  }
+  setupGuestNameField('multi', existingAnsweredName);
 
   // 回答状態を初期化
   state.batchGuestAnswers = {};
@@ -3187,7 +3981,7 @@ function renderBatchGuestView(items, missingIds) {
           <span class="badge">#${idx + 1}</span>
           ${badges.join('')}
         </div>
-        <a href="${getBaseUrl()}?id=${encodeURIComponent(ev.id)}" class="btn-text-muted" style="margin:0;font-size:0.82rem;">個別画面</a>
+        <a href="${escapeHtml(`${getBaseUrl()}?id=${encodeURIComponent(ev.id)}`)}" class="btn-text-muted" style="margin:0;font-size:0.82rem;">個別画面</a>
       </div>
       <h2 class="multi-ev-title">${escapeHtml(ev.title)}</h2>
       <div class="multi-ev-meta">
@@ -3230,6 +4024,7 @@ function renderBatchGuestView(items, missingIds) {
       block.querySelectorAll('.choice-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const val = btn.dataset.val;
+          state.batchFormDirty = true;
           if (!state.batchGuestAnswers[ev.id]) state.batchGuestAnswers[ev.id] = {};
           state.batchGuestAnswers[ev.id][d.id] = val;
           block.querySelectorAll('.choice-btn').forEach(b => b.classList.remove('selected-ok', 'selected-maybe', 'selected-ng'));
@@ -3242,6 +4037,7 @@ function renderBatchGuestView(items, missingIds) {
 
     // 条件メモ入力
     card.querySelector('.inp-multi-memo').addEventListener('input', (e) => {
+      state.batchFormDirty = true;
       state.batchGuestMemos[ev.id] = e.target.value;
     });
 
@@ -3256,7 +4052,7 @@ function renderBatchGuestView(items, missingIds) {
         const row = document.createElement('div');
         row.className = 'multi-ev-cal-row';
         row.innerHTML = `
-          <a href="${gcalUrl}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録${okDates.length > 1 ? ' (' + escapeHtml(formatDateOnly(d.date)) + ')' : ''}</a>
+          <a href="${escapeHtml(gcalUrl)}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録${okDates.length > 1 ? ' (' + escapeHtml(formatDateOnly(d.date)) + ')' : ''}</a>
           <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhoneカレンダー (.ics)</button>
         `;
         row.querySelector('.btn-open-gcal').addEventListener('click', (e) => {
@@ -3281,9 +4077,10 @@ function renderBatchGuestView(items, missingIds) {
     listEl.appendChild(card);
   });
 
+  const allClosed = items.every(it => it.event.is_closed);
+  setGuestNameDisabled('multi', allClosed);
   const submitBtn = $('btn-multi-guest-submit');
   if (submitBtn) {
-    const allClosed = items.every(it => it.event.is_closed);
     submitBtn.disabled = allClosed;
     submitBtn.textContent = allClosed
       ? 'すべてのイベントが受付終了しています'
@@ -3293,7 +4090,7 @@ function renderBatchGuestView(items, missingIds) {
 
 async function handleBatchGuestSubmit() {
   if (state.isSubmitting) return;
-  const name = ($('multi-guest-name')?.value || '').trim();
+  const { name, mode: submittedNameMode } = resolveGuestNameForSubmit('multi');
   if (!name) {
     showToast('上の入力欄にお名前を入力してください');
     $('multi-guest-name')?.focus();
@@ -3316,9 +4113,11 @@ async function handleBatchGuestSubmit() {
       return;
     }
 
+    const cleanAns = {};
+    dates.forEach(d => { if (ans[d.id]) cleanAns[d.id] = ans[d.id]; });
     itemsToSend.push({
       event_id: ev.id,
-      answers: ans,
+      answers: cleanAns,
       condition_memo: (state.batchGuestMemos[ev.id] || '').trim(),
       response_id: it.my_response?.response_id || getMyResponseId(ev.id)
     });
@@ -3335,8 +4134,9 @@ async function handleBatchGuestSubmit() {
   }
 
   const submitBtn = $('btn-multi-guest-submit');
+  const targetBatchIds = state.currentBatchIds.slice();
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
-  state.routeSeq++;
   if (submitBtn) {
     submitBtn.disabled = true;
     submitBtn.textContent = `${itemsToSend.length}件の回答を送信中...`;
@@ -3348,8 +4148,8 @@ async function handleBatchGuestSubmit() {
       name,
       line_user_id: state.lineProfile?.userId || '',
       line_display_name: state.lineProfile?.displayName || '',
-      batch_ids: state.currentBatchIds,
-      my_response_map: getScopedResponseMap(state.currentBatchIds),
+      batch_ids: targetBatchIds,
+      my_response_map: getScopedResponseMap(targetBatchIds),
       items: itemsToSend
     });
 
@@ -3357,33 +4157,91 @@ async function handleBatchGuestSubmit() {
       setMyResponseIdsBulk(res.response_ids);
     }
     itemsToSend.forEach(it => clearEventCache(it.event_id));
-    localStorage.setItem(STORAGE_GUEST_NAME, name);
+    if (res.ok) {
+      if (state.lineProfile?.displayName) saveGuestNameMode(submittedNameMode);
+      if (submittedNameMode === 'custom') {
+        try { localStorage.setItem(STORAGE_GUEST_NAME, name); } catch {}
+      }
+    }
     clearDashboardCache();
+    const batchItems = (res.batch_data && Array.isArray(res.batch_data.items)) ? res.batch_data.items : null;
+    const batchMissing = (res.batch_data && Array.isArray(res.batch_data.missing_ids)) ? res.batch_data.missing_ids : [];
+    if (batchMissing.length > 0) {
+      pruneMyResponseIds(batchMissing);
+      unhideInvitedEventIds(batchMissing);
+    }
+    if (batchItems && batchItems.length > 1) {
+      saveBatchCache(targetBatchIds, res.batch_data);
+    } else if (batchItems) {
+      clearBatchCache(targetBatchIds);
+    }
+    if (mySeq !== state.routeSeq) return;
+
+    state.batchFormDirty = false;
+    state.batchNameTouched = false;
 
     const failed = (res.results || []).filter(r => !r.ok);
     if (!res.ok) {
-      alert(res.error || '送信に失敗しました');
+      const detail = failed.length > 0
+        ? '\n' + failed.map(f => `・${f.title || f.event_id}：${f.error}`).join('\n')
+        : '';
+      alert((res.error || '送信に失敗しました') + detail);
     } else if (failed.length > 0) {
       alert(`${res.success_count}件の回答を送信しました。\n※以下は送信できませんでした：\n` + failed.map(f => `・${f.title || f.event_id}：${f.error}`).join('\n'));
     } else {
       showToast(`${res.success_count}件の回答を送信しました！`);
     }
 
-    if (res.batch_data && Array.isArray(res.batch_data.items) && res.batch_data.items.length > 1) {
-      saveBatchCache(state.currentBatchIds, res.batch_data);
-      state.batchGuestItems = res.batch_data.items;
-      renderBatchGuestView(res.batch_data.items, res.batch_data.missing_ids || []);
+    if (batchItems && batchItems.length > 1) {
+      state.batchGuestItems = batchItems;
+      state.lastBatchRenderSig = JSON.stringify({ i: batchItems, m: batchMissing });
+      renderBatchGuestView(batchItems, batchMissing);
+    } else if (batchItems && batchItems.length === 1) {
+      const singlePayload = {
+        ok: true,
+        is_admin: false,
+        event: batchItems[0].event,
+        counts: batchItems[0].counts,
+        total_respondents: batchItems[0].total_respondents,
+        my_response: batchItems[0].my_response || null
+      };
+      state.currentBatchIds = [];
+      state.currentEventId = batchItems[0].event.id;
+      state.eventData = singlePayload;
+      state.lastEventRenderSig = JSON.stringify({
+        is_admin: false,
+        event: singlePayload.event,
+        counts: singlePayload.counts,
+        responses: null,
+        my_response: singlePayload.my_response,
+        invited_memo: null
+      });
+      try {
+        window.history.replaceState({}, '', `${getBaseUrl()}?id=${encodeURIComponent(state.currentEventId)}`);
+      } catch {}
+      saveEventCache(state.currentEventId, singlePayload);
+      addInvitedEventHistory(state.currentEventId);
+      renderGuestView(singlePayload);
+    } else if (batchItems && batchItems.length === 0) {
+      pruneMyResponseIds(targetBatchIds);
+      unhideInvitedEventIds(targetBatchIds);
+      showErrorView('招待されたイベントが見つかりませんでした（削除されたか、開催から7日経過し自動削除されました）。');
     } else {
-      await loadBatchEventsAndRender();
+      await loadBatchEventsAndRender(mySeq);
     }
   } catch (err) {
-    alert('送信エラー: ' + err.message);
+    if (mySeq === state.routeSeq) {
+      alert('送信エラー: ' + err.message);
+    }
   } finally {
     state.isSubmitting = false;
     const btnNow = $('btn-multi-guest-submit');
     if (btnNow) {
-      btnNow.disabled = false;
-      btnNow.textContent = '選択した回答をまとめて送信する';
+      const allClosedNow = state.batchGuestItems.length > 0 && state.batchGuestItems.every(it => it.event.is_closed);
+      btnNow.disabled = allClosedNow;
+      btnNow.textContent = allClosedNow
+        ? 'すべてのイベントが受付終了しています'
+        : '選択した回答をまとめて送信する';
     }
   }
 }
@@ -3419,22 +4277,8 @@ function renderEventMeta(metaEl, noteBoxEl, ev) {
   }
 }
 
-function renderGuestView(data) {
-  hideAllViews();
-  setHeaderButtons('guest');
-  $('view-guest').classList.remove('hidden');
-
-  const backAdminBtn = $('btn-guest-back-admin');
-  if (backAdminBtn) {
-    backAdminBtn.classList.toggle('hidden', !state.forcePreview);
-  }
-
-  const { event: ev, counts, my_response: myRes } = data;
+function renderGuestStatusSummary(ev, counts, myRes = null) {
   const dates = Array.isArray(ev.dates) ? ev.dates : [];
-
-  $('guest-title').textContent = ev.title;
-  renderEventMeta($('guest-meta'), $('guest-note-box'), ev);
-
   const badges = [];
   if (state.forcePreview) badges.push('<span class="badge badge-admin">招待画面プレビュー中</span>');
   if (ev.is_closed) {
@@ -3479,26 +4323,9 @@ function renderGuestView(data) {
     }).join('');
   }
 
-  renderGuestCalendarCard(ev, myRes);
-
-  state.guestAnswers = {};
-  if (myRes) {
-    $('guest-name').value = myRes.name;
-    $('guest-condition-memo').value = myRes.condition_memo || '';
-    state.guestAnswers = { ...(myRes.answers || {}) };
-    $('guest-form-title').textContent = '回答を変更する';
-    $('btn-guest-submit').textContent = '回答を更新する';
-    $('guest-saved-hint').classList.remove('hidden');
-  } else {
-    const autoName = state.lineProfile?.displayName || localStorage.getItem(STORAGE_GUEST_NAME) || '';
-    $('guest-name').value = autoName;
-    $('guest-condition-memo').value = '';
-    $('guest-form-title').textContent = '出欠を回答する';
-    $('btn-guest-submit').textContent = '回答を送信する';
-    $('guest-saved-hint').classList.add('hidden');
-  }
-
   const closedBanner = $('guest-closed-banner');
+  setGuestNameDisabled('single', ev.is_closed);
+  if ($('guest-condition-memo')) $('guest-condition-memo').disabled = Boolean(ev.is_closed);
   if (ev.is_closed) {
     closedBanner.textContent = 'このイベントは幹事によって受付が締め切られています。';
     closedBanner.className = 'banner banner-closed';
@@ -3506,10 +4333,86 @@ function renderGuestView(data) {
     $('btn-guest-submit').disabled = true;
   } else {
     closedBanner.classList.add('hidden');
-    $('btn-guest-submit').disabled = false;
+    if (!state.isSubmitting) $('btn-guest-submit').disabled = false;
+  }
+
+  // 入力途中の選択を維持したまま、各日程の満員・締切によるボタン有効/無効だけ最新化
+  const choiceContainer = $('guest-answer-inputs');
+  if (choiceContainer && choiceContainer.children.length > 0) {
+    const grids = Array.from(choiceContainer.querySelectorAll('.choice-grid'));
+    let clearedFullChoice = false;
+    dates.forEach(d => {
+      const grid = grids.find(el => el.dataset.dateId === d.id);
+      if (!grid) return;
+      const c = counts?.[d.id] || { ok: 0, maybe: 0, ng: 0 };
+      const prevAns = myRes?.answers?.[d.id] || null;
+      const isFullLocked = ev.auto_close && c.ok >= ev.capacity && prevAns !== 'ok';
+      const fullBadge = grid.parentElement?.querySelector('.choice-full-badge');
+      if (fullBadge) fullBadge.classList.toggle('hidden', !isFullLocked);
+      const okBtn = grid.querySelector('[data-val="ok"]');
+      const maybeBtn = grid.querySelector('[data-val="maybe"]');
+      const ngBtn = grid.querySelector('[data-val="ng"]');
+      if (okBtn) {
+        okBtn.disabled = Boolean(ev.is_closed || isFullLocked);
+        const sm = okBtn.querySelector('small');
+        if (sm) sm.textContent = isFullLocked ? '満員' : 'いけます';
+        if (isFullLocked && state.guestAnswers[d.id] === 'ok') {
+          okBtn.classList.remove('selected-ok');
+          delete state.guestAnswers[d.id];
+          clearedFullChoice = true;
+        }
+      }
+      if (maybeBtn) {
+        maybeBtn.disabled = Boolean(ev.is_closed);
+        const sm = maybeBtn.querySelector('small');
+        if (sm) sm.textContent = isFullLocked ? 'キャンセル待ち' : '調整中';
+      }
+      if (ngBtn) {
+        ngBtn.disabled = Boolean(ev.is_closed);
+      }
+    });
+    if (clearedFullChoice) {
+      showToast('満員になった日程があります。△保留（キャンセル待ち）等を選び直してください');
+    }
+  }
+}
+
+function renderGuestView(data) {
+  hideAllViews();
+  setHeaderButtons('guest');
+  $('view-guest').classList.remove('hidden');
+  if ($('btn-guest-refresh')) { $('btn-guest-refresh').disabled = false; $('btn-guest-refresh').textContent = '最新に更新'; }
+
+  const backAdminBtn = $('btn-guest-back-admin');
+  if (backAdminBtn) {
+    backAdminBtn.classList.toggle('hidden', !state.forcePreview);
+  }
+
+  const { event: ev, counts, my_response: myRes } = data;
+
+  $('guest-title').textContent = ev.title;
+  renderEventMeta($('guest-meta'), $('guest-note-box'), ev);
+
+  renderGuestCalendarCard(ev, myRes);
+
+  state.guestAnswers = {};
+  if (myRes) {
+    setupGuestNameField('single', myRes.name);
+    $('guest-condition-memo').value = myRes.condition_memo || '';
+    state.guestAnswers = { ...(myRes.answers || {}) };
+    $('guest-form-title').textContent = '回答を変更する';
+    $('btn-guest-submit').textContent = '回答を更新する';
+    $('guest-saved-hint').classList.remove('hidden');
+  } else {
+    setupGuestNameField('single', '');
+    $('guest-condition-memo').value = '';
+    $('guest-form-title').textContent = '出欠を回答する';
+    $('btn-guest-submit').textContent = '回答を送信する';
+    $('guest-saved-hint').classList.add('hidden');
   }
 
   renderGuestChoiceInputs(ev, counts, myRes);
+  renderGuestStatusSummary(ev, counts, myRes);
 }
 
 function renderGuestChoiceInputs(ev, counts, myRes) {
@@ -3525,8 +4428,8 @@ function renderGuestChoiceInputs(ev, counts, myRes) {
     const block = document.createElement('div');
     block.className = ev.mode === 'multi' ? 'multi-day-item' : 'form-group';
     const headerHtml = ev.mode === 'multi'
-      ? `<div class="multi-day-head"><span class="multi-day-label">${escapeHtml(formatDateLabel(d.date, d.time))}</span>${isFullLocked ? '<span class="badge badge-full">満員（キャンセル待ち可）</span>' : ''}</div>`
-      : `<label>参加可否 <span class="req">必須</span>${isFullLocked ? ' <span class="badge badge-full">現在満員・保留でキャンセル待ち</span>' : ''}</label>`;
+      ? `<div class="multi-day-head"><span class="multi-day-label">${escapeHtml(formatDateLabel(d.date, d.time))}</span><span class="badge badge-full choice-full-badge ${isFullLocked ? '' : 'hidden'}">満員（キャンセル待ち可）</span></div>`
+      : `<label>参加可否 <span class="req">必須</span> <span class="badge badge-full choice-full-badge ${isFullLocked ? '' : 'hidden'}">現在満員・保留でキャンセル待ち</span></label>`;
 
     block.innerHTML = `
       ${headerHtml}
@@ -3540,6 +4443,7 @@ function renderGuestChoiceInputs(ev, counts, myRes) {
     block.querySelectorAll('.choice-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const val = btn.dataset.val;
+        state.guestFormDirty = true;
         state.guestAnswers[d.id] = val;
         block.querySelectorAll('.choice-btn').forEach(b => b.classList.remove('selected-ok', 'selected-maybe', 'selected-ng'));
         btn.classList.add(`selected-${val}`);
@@ -3555,30 +4459,38 @@ async function handleGuestSubmit(e) {
   if (!state.eventData || state.isSubmitting) return;
 
   const ev = state.eventData.event;
-  const name = $('guest-name').value.trim();
+  const { name, mode: submittedNameMode } = resolveGuestNameForSubmit('single');
   const conditionMemo = $('guest-condition-memo').value.trim();
 
-  if (!name) { showToast('名前を入力してください'); return; }
+  if (!name) {
+    showToast('名前を入力してください');
+    $('guest-name')?.focus();
+    return;
+  }
   for (const d of (ev.dates || [])) {
     if (!state.guestAnswers[d.id]) { showToast('すべての日程で ◯ / △ / ✕ を選択してください'); return; }
   }
 
-  const hasOk = Object.values(state.guestAnswers).includes('ok');
   const submitBtn = $('btn-guest-submit');
+  const targetEventId = ev.id;
+  const wasPreview = state.forcePreview;
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
-  state.routeSeq++;
   if (submitBtn) {
     submitBtn.disabled = true;
     submitBtn.textContent = '送信中...';
   }
 
   try {
-    const existingRid = getMyResponseId(ev.id);
+    const cleanGuestAnswers = {};
+    (ev.dates || []).forEach(d => { if (state.guestAnswers[d.id]) cleanGuestAnswers[d.id] = state.guestAnswers[d.id]; });
+    const hasOk = Object.values(cleanGuestAnswers).includes('ok');
+    const existingRid = state.eventData?.my_response?.response_id || getMyResponseId(targetEventId);
     const res = await apiPost({
       action: 'submit_response',
-      event_id: ev.id,
+      event_id: targetEventId,
       name,
-      answers: state.guestAnswers,
+      answers: cleanGuestAnswers,
       condition_memo: conditionMemo,
       response_id: existingRid,
       line_user_id: state.lineProfile?.userId || '',
@@ -3586,32 +4498,79 @@ async function handleGuestSubmit(e) {
     });
 
     if (!res.ok) {
-      alert(res.error || '送信に失敗しました');
-      await loadEventAndRender();
+      clearEventCache(targetEventId);
+      if (mySeq === state.routeSeq) {
+        alert(res.error || '送信に失敗しました');
+        state.guestFormDirty = false;
+        state.guestNameTouched = false;
+        state.lastEventRenderSig = '';
+        await loadEventAndRender(true, mySeq);
+      }
       return;
     }
 
-    localStorage.setItem(STORAGE_GUEST_NAME, name);
-    setMyResponseId(ev.id, res.response_id);
-    if (!state.forcePreview) addInvitedEventHistory(ev.id);
-    clearDashboardCache();
+    if (state.lineProfile?.displayName) saveGuestNameMode(submittedNameMode);
+    if (submittedNameMode === 'custom') {
+      try { localStorage.setItem(STORAGE_GUEST_NAME, name); } catch {}
+    }
+    setMyResponseId(targetEventId, res.response_id);
+    if (!wasPreview) {
+      addInvitedEventHistory(targetEventId);
+      clearDashboardCache();
+    }
+    if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+      state.guestFormDirty = false;
+      state.guestNameTouched = false;
+    }
     showToast('回答を送信しました！');
     if (res.event && res.counts && res.my_response) {
-      state.eventData = res;
-      if (!state.forcePreview) saveEventCache(ev.id, res);
-      renderGuestView(res);
-    } else {
-      await loadEventAndRender();
+      if (!wasPreview) {
+        saveEventCache(targetEventId, res);
+      } else {
+        // 幹事プレビュー（自分の出欠入力・変更）から回答した場合、幹事用キャッシュと一覧キャッシュへ即反映
+        const adminCache = loadEventCache(targetEventId);
+        if (adminCache && adminCache.is_admin && Array.isArray(adminCache.responses)) {
+          const nextResps = adminCache.responses.filter(r => r.response_id !== res.my_response.response_id);
+          nextResps.push(Object.assign({}, res.my_response, {
+            line_user_id: state.lineProfile?.userId || '',
+            is_mine: true
+          }));
+          adminCache.responses = nextResps;
+          adminCache.counts = res.counts;
+          adminCache.total_respondents = res.total_respondents;
+          saveEventCache(targetEventId, adminCache);
+          upsertEventInDashboardCache(adminCache.event, nextResps);
+        } else {
+          clearEventCache(targetEventId);
+          clearDashboardCache();
+        }
+      }
+      if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+        state.eventData = res;
+        state.lastEventRenderSig = JSON.stringify({
+          is_admin: res.is_admin,
+          event: res.event,
+          counts: res.counts,
+          responses: res.responses || null,
+          my_response: res.my_response || null,
+          invited_memo: res.invited_memo || null
+        });
+        renderGuestView(res);
+      }
+    } else if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+      await loadEventAndRender(false, mySeq);
     }
 
-    if (hasOk) {
+    if (hasOk && mySeq === state.routeSeq && state.currentEventId === targetEventId) {
       const calCard = $('guest-calendar-card');
       if (calCard && !calCard.classList.contains('hidden')) {
         calCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
   } catch (err) {
-    alert('送信エラー: ' + err.message);
+    if (mySeq === state.routeSeq) {
+      alert('送信エラー: ' + err.message);
+    }
   } finally {
     state.isSubmitting = false;
     const btnNow = $('btn-guest-submit');
@@ -3625,10 +4584,12 @@ async function handleGuestSubmit(e) {
 /* =====================================================
    ビュー3：イベント詳細・幹事管理画面
 ===================================================== */
-function renderAdminView(data) {
+function renderAdminView(data, options = {}) {
+  const { preserveEditForm = false } = options;
   hideAllViews();
   setHeaderButtons('admin');
   $('view-admin').classList.remove('hidden');
+  if ($('btn-admin-refresh')) { $('btn-admin-refresh').disabled = false; $('btn-admin-refresh').textContent = '最新に更新'; }
 
   const { event: ev, counts, responses = [] } = data;
   const dates = Array.isArray(ev.dates) ? ev.dates : [];
@@ -3649,16 +4610,28 @@ function renderAdminView(data) {
     stBadge.className = 'badge badge-open';
   }
 
-  $('toggle-manual-close').checked = Boolean(ev.is_closed);
-  $('admin-edit-title').value = ev.title;
-  $('admin-edit-capacity').value = ev.capacity;
-  $('admin-edit-location').value = ev.location;
-  if ($('admin-edit-fee')) $('admin-edit-fee').value = ev.fee || '';
-  $('admin-edit-auto-close').checked = Boolean(ev.auto_close);
-  $('admin-edit-note').value = ev.note;
+  const isIncomplete = Boolean(data._isIncompleteStub);
+  const toggleCloseEl = $('toggle-manual-close');
+  if (toggleCloseEl) {
+    toggleCloseEl.checked = Boolean(ev.is_closed);
+    if (!state.isSubmitting) toggleCloseEl.disabled = isIncomplete;
+  }
+  const saveBtnEl = $('btn-admin-save-settings');
+  if (saveBtnEl && !state.isSubmitting) {
+    saveBtnEl.disabled = isIncomplete;
+    saveBtnEl.textContent = isIncomplete ? '最新データ同期中...' : '編集内容を保存';
+  }
+  if (!preserveEditForm) {
+    $('admin-edit-title').value = ev.title || '';
+    $('admin-edit-capacity').value = ev.capacity || 4;
+    $('admin-edit-location').value = ev.location || '';
+    if ($('admin-edit-fee')) $('admin-edit-fee').value = ev.fee || '';
+    $('admin-edit-auto-close').checked = Boolean(ev.auto_close);
+    $('admin-edit-note').value = ev.note || '';
+    renderAdminEditDates(ev);
+  }
 
   renderInviteStatus();
-  renderAdminEditDates(ev);
   renderAdminResponses(ev, counts, responses);
   setupConfirmSection(ev, counts);
 }
@@ -3702,6 +4675,10 @@ function renderInviteStatus() {
 
 async function handleAdminInviteSend() {
   if (!state.eventData) return;
+  if (state.eventData._isIncompleteStub) {
+    showToast('最新データを同期中です。少しお待ちください');
+    return;
+  }
 
   if (state.invitedHistory.length > 0) {
     const lastTime = getLastInviteSentTime();
@@ -3723,7 +4700,7 @@ async function handleAdminInviteSend() {
         saveEventCache(state.currentEventId, state.eventData);
       }
     }
-    clearDashboardCache();
+    incrementInviteCountInDashboardCache(state.currentEventId);
     renderInviteStatus();
     recordInviteLogBackground(state.currentEventId, state.currentAdminKey, nowIso);
   };
@@ -3777,12 +4754,13 @@ function addAdminEditDateRow(dateObj, isMulti, overrideTime = null) {
     ${buildTimeSelectHtml(parsed.sh, parsed.sm, parsed.eh, parsed.em)}
   `;
 
-  bindDatePickerToRow(div);
-  bindTimeSelectEvents(div);
+  bindDatePickerToRow(div, () => { state.adminEditDirty = true; });
+  bindTimeSelectEvents(div, () => { state.adminEditDirty = true; });
 
   if (isMulti) {
     div.querySelector('.btn-remove-row').addEventListener('click', () => {
       if (container.children.length <= 1) { showToast('候補日は最低1件必要です'); return; }
+      state.adminEditDirty = true;
       div.remove();
       renumberRows(container, '候補');
     });
@@ -3835,17 +4813,21 @@ function renderAdminResponses(ev, counts, responses) {
       listEl.appendChild(titleDiv);
 
       items.forEach(r => {
+        const isTemp = String(r.response_id || '').startsWith('tmp_');
         const row = document.createElement('div');
         row.className = 'resp-row';
         row.innerHTML = `
           <div>
             <div class="resp-name">${escapeHtml(r.name)}</div>
             ${r.condition_memo ? `<div class="resp-memo">条件メモ：${escapeHtml(r.condition_memo)}</div>` : ''}
-            <div class="resp-time">更新：${escapeHtml(formatShortTimestamp(r.updated_at))}</div>
+            ${r.updated_at ? `<div class="resp-time">更新：${escapeHtml(formatShortTimestamp(r.updated_at))}</div>` : ''}
           </div>
-          <button type="button" class="btn-text-danger btn-del-resp">削除</button>
+          ${isTemp
+            ? '<span class="muted-text" style="font-size:0.78rem;margin:0;">同期中</span>'
+            : '<button type="button" class="btn-text-danger btn-del-resp">削除</button>'}
         `;
-        row.querySelector('.btn-del-resp').addEventListener('click', () => handleDeleteResponse(r));
+        const delBtn = row.querySelector('.btn-del-resp');
+        if (delBtn) delBtn.addEventListener('click', () => handleDeleteResponse(r));
         listEl.appendChild(row);
       });
     });
@@ -3880,12 +4862,15 @@ function renderAdminResponses(ev, counts, responses) {
         const ans = r.answers?.[d.id] || '';
         return `<td class="${ans ? 'mark-' + ans : ''}">${markText[ans] || '-'}</td>`;
       }).join('');
+      const isTemp = String(r.response_id || '').startsWith('tmp_');
       return `
         <tr>
-          <td><strong>${escapeHtml(r.name)}</strong><div class="resp-time">${escapeHtml(formatShortTimestamp(r.updated_at))}</div></td>
+          <td><strong>${escapeHtml(r.name)}</strong>${r.updated_at ? `<div class="resp-time">${escapeHtml(formatShortTimestamp(r.updated_at))}</div>` : ''}</td>
           ${cells}
           <td style="text-align:left;min-width:120px;">${escapeHtml(r.condition_memo || '-')}</td>
-          <td><button type="button" class="btn-text-danger btn-del-matrix" data-idx="${idx}">削除</button></td>
+          <td>${isTemp
+            ? '<span class="muted-text" style="font-size:0.78rem;margin:0;">同期中</span>'
+            : `<button type="button" class="btn-text-danger btn-del-matrix" data-idx="${idx}">削除</button>`}</td>
         </tr>
       `;
     }).join('');
@@ -3911,10 +4896,16 @@ function renderAdminResponses(ev, counts, responses) {
 
 async function handleDeleteResponse(resp) {
   if (state.isSubmitting) return;
+  if (!resp || String(resp.response_id || '').startsWith('tmp_')) {
+    showToast('データ同期中です。1秒ほどお待ちください');
+    return;
+  }
   if (!confirm(`「${resp.name}」さんの回答を削除しますか？`)) return;
 
+  const targetEventId = state.currentEventId;
+  const targetAdminKey = state.currentAdminKey;
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
-  state.routeSeq++;
 
   // 楽観的UI更新：即座に一覧と人数から削除（白幕ロードなし）
   if (state.eventData && Array.isArray(state.eventData.responses)) {
@@ -3931,31 +4922,48 @@ async function handleDeleteResponse(resp) {
     state.eventData.counts = newCounts;
     state.eventData.total_respondents = state.eventData.responses.length;
     if (!state.eventData._isPreviewStub) {
-      saveEventCache(state.currentEventId, state.eventData);
+      saveEventCache(targetEventId, state.eventData);
     }
     upsertEventInDashboardCache(state.eventData.event, state.eventData.responses);
-    renderAdminView(state.eventData);
+    renderAdminView(state.eventData, { preserveEditForm: state.adminEditDirty });
   }
   showToast('回答を削除しました');
 
   try {
     const res = await apiPost({
       action: 'admin_delete_response',
-      event_id: state.currentEventId,
-      admin_key: state.currentAdminKey,
+      event_id: targetEventId,
+      admin_key: targetAdminKey,
       line_user_id: state.lineProfile?.userId || '',
       response_id: resp.response_id
     });
     if (!res.ok) throw new Error(res.error || '削除に失敗しました');
+    removeMyResponseIdIfMatch(targetEventId, resp.response_id);
     if (res.is_admin && res.event) {
-      state.eventData = res;
-      saveEventCache(state.currentEventId, res);
+      saveEventCache(targetEventId, res);
       upsertEventInDashboardCache(res.event, res.responses || []);
-      state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
-      renderAdminView(res);
+      if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+        state.eventData = res;
+        state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
+        state.lastEventRenderSig = JSON.stringify({
+          is_admin: res.is_admin,
+          event: res.event,
+          counts: res.counts,
+          responses: res.responses || null,
+          my_response: res.my_response || null,
+          invited_memo: res.invited_memo || null
+        });
+        renderAdminView(res, { preserveEditForm: state.adminEditDirty });
+      }
     }
   } catch (err) {
-    alert('削除エラー（再読み込みして確認してください）: ' + err.message);
+    clearEventCache(targetEventId);
+    clearDashboardCache();
+    alert('削除エラー（最新の状態を再読み込みします）: ' + err.message);
+    if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+      state.lastEventRenderSig = '';
+      loadEventAndRender(true, mySeq);
+    }
   } finally {
     state.isSubmitting = false;
   }
@@ -3965,60 +4973,90 @@ async function handleDeleteResponse(resp) {
    イベント編集保存（日時・候補日・セット料金含む）＆締切スイッチ
 ===================================================== */
 async function handleManualCloseToggle() {
-  if (state.isSubmitting) return;
   const toggleEl = $('toggle-manual-close');
+  if (state.isSubmitting || state.eventData?._isIncompleteStub) {
+    if (toggleEl) toggleEl.checked = Boolean(state.eventData?.event?.is_closed);
+    showToast(state.eventData?._isIncompleteStub ? '最新データを同期中です。少しお待ちください' : '処理中です。少し待ってから操作してください');
+    return;
+  }
   const isClosed = toggleEl.checked;
   const prevClosed = state.eventData?.event?.is_closed ?? !isClosed;
+  const targetEventId = state.currentEventId;
+  const targetAdminKey = state.currentAdminKey;
+  const mySeq = ++state.routeSeq;
 
   state.isSubmitting = true;
-  state.routeSeq++;
   toggleEl.disabled = true;
 
   // 楽観的UI更新：押した瞬間にバッジとキャッシュを即反映（白幕ロードなし）
   if (state.eventData && state.eventData.event) {
     state.eventData.event.is_closed = isClosed;
     if (!state.eventData._isPreviewStub) {
-      saveEventCache(state.currentEventId, state.eventData);
+      saveEventCache(targetEventId, state.eventData);
     }
     upsertEventInDashboardCache(state.eventData.event, state.eventData.responses || []);
-    renderAdminView(state.eventData);
+    renderAdminView(state.eventData, { preserveEditForm: state.adminEditDirty });
   }
   showToast(isClosed ? '受付を締め切りました' : '受付を再開しました');
 
   try {
     const res = await apiPost({
       action: 'admin_update',
-      event_id: state.currentEventId,
-      admin_key: state.currentAdminKey,
+      event_id: targetEventId,
+      admin_key: targetAdminKey,
       line_user_id: state.lineProfile?.userId || '',
       return_full: true,
       updates: { is_closed: isClosed }
     });
     if (!res.ok) throw new Error(res.error);
     if (res.is_admin && res.event) {
-      state.eventData = res;
-      saveEventCache(state.currentEventId, res);
+      saveEventCache(targetEventId, res);
       upsertEventInDashboardCache(res.event, res.responses || []);
-      state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
-      renderAdminView(res);
+      if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+        state.eventData = res;
+        state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
+        state.lastEventRenderSig = JSON.stringify({
+          is_admin: res.is_admin,
+          event: res.event,
+          counts: res.counts,
+          responses: res.responses || null,
+          my_response: res.my_response || null,
+          invited_memo: res.invited_memo || null
+        });
+        renderAdminView(res, { preserveEditForm: state.adminEditDirty });
+      }
     }
   } catch (err) {
-    toggleEl.checked = prevClosed;
-    if (state.eventData && state.eventData.event) {
-      state.eventData.event.is_closed = prevClosed;
-      renderAdminView(state.eventData);
+    clearEventCache(targetEventId);
+    clearDashboardCache();
+    if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+      toggleEl.checked = prevClosed;
+      if (state.eventData && state.eventData.event) {
+        state.eventData.event.is_closed = prevClosed;
+        if (!state.eventData._isPreviewStub) {
+          saveEventCache(targetEventId, state.eventData);
+        }
+        upsertEventInDashboardCache(state.eventData.event, state.eventData.responses || []);
+        renderAdminView(state.eventData, { preserveEditForm: state.adminEditDirty });
+      }
     }
     alert('更新エラー: ' + err.message);
   } finally {
     state.isSubmitting = false;
-    toggleEl.disabled = false;
+    if (toggleEl) {
+      toggleEl.disabled = Boolean(state.eventData?._isIncompleteStub);
+    }
   }
 }
 
 async function handleAdminSaveSettings() {
   if (state.isSubmitting) return;
+  if (state.eventData?._isIncompleteStub) {
+    showToast('最新データを同期中です。少しお待ちください');
+    return;
+  }
   const title = $('admin-edit-title').value.trim();
-  const capacity = Number($('admin-edit-capacity').value) || 4;
+  const capacity = Math.max(1, Math.min(99, Math.round(Number($('admin-edit-capacity').value)) || 4));
   const location = $('admin-edit-location').value.trim();
   const fee = ($('admin-edit-fee')?.value || '').trim();
   const autoClose = $('admin-edit-auto-close').checked;
@@ -4039,8 +5077,11 @@ async function handleAdminSaveSettings() {
   }
 
   const saveBtn = $('btn-admin-save-settings');
+  const targetEventId = state.currentEventId;
+  const targetAdminKey = state.currentAdminKey;
+  const mySeq = ++state.routeSeq;
   state.isSubmitting = true;
-  state.routeSeq++;
+  state.adminEditDirty = false;
   if (saveBtn) {
     saveBtn.disabled = true;
     saveBtn.textContent = '保存中...';
@@ -4048,11 +5089,30 @@ async function handleAdminSaveSettings() {
 
   // 楽観的UI更新：即座に画面上の表示とキャッシュを更新（白幕ロードなし）
   if (state.eventData && state.eventData.event) {
-    const optimisticDates = editedDates.map((d, i) => ({
-      id: d.id || ('d' + (i + 1)),
-      date: d.date,
-      time: d.time
-    }));
+    const existingDates = Array.isArray(state.eventData.event.dates) ? state.eventData.event.dates : [];
+    let maxDateNum = existingDates.reduce((max, d) => {
+      const m = /^d(\d+)$/.exec(String(d.id || ''));
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0);
+    (state.eventData.responses || []).forEach(r => {
+      Object.keys(r.answers || {}).forEach(k => {
+        const m = /^d(\d+)$/.exec(String(k));
+        if (m) maxDateNum = Math.max(maxDateNum, Number(m[1]));
+      });
+    });
+    const usedDateIds = new Set();
+    const optimisticDates = editedDates.map(d => {
+      let did = String(d.id || '').trim();
+      if (state.eventData.event.mode === 'single' && !did && existingDates[0]?.id) {
+        did = String(existingDates[0].id).trim();
+      }
+      if (!did || usedDateIds.has(did)) {
+        maxDateNum++;
+        did = 'd' + maxDateNum;
+      }
+      usedDateIds.add(did);
+      return { id: did, date: d.date, time: d.time };
+    });
     Object.assign(state.eventData.event, {
       title,
       capacity,
@@ -4062,8 +5122,17 @@ async function handleAdminSaveSettings() {
       note,
       dates: optimisticDates
     });
+    const recomputedCounts = {};
+    optimisticDates.forEach(d => { recomputedCounts[d.id] = { ok: 0, maybe: 0, ng: 0 }; });
+    (state.eventData.responses || []).forEach(r => {
+      optimisticDates.forEach(d => {
+        const st = r.answers?.[d.id];
+        if (st === 'ok' || st === 'maybe' || st === 'ng') recomputedCounts[d.id][st]++;
+      });
+    });
+    state.eventData.counts = recomputedCounts;
     if (!state.eventData._isPreviewStub) {
-      saveEventCache(state.currentEventId, state.eventData);
+      saveEventCache(targetEventId, state.eventData);
     }
     upsertEventInDashboardCache(state.eventData.event, state.eventData.responses || []);
     renderAdminView(state.eventData);
@@ -4074,8 +5143,8 @@ async function handleAdminSaveSettings() {
   try {
     const res = await apiPost({
       action: 'admin_update',
-      event_id: state.currentEventId,
-      admin_key: state.currentAdminKey,
+      event_id: targetEventId,
+      admin_key: targetAdminKey,
       line_user_id: state.lineProfile?.userId || '',
       return_full: true,
       updates: {
@@ -4090,20 +5159,37 @@ async function handleAdminSaveSettings() {
     });
     if (!res.ok) throw new Error(res.error);
     if (res.is_admin && res.event) {
-      state.eventData = res;
-      saveEventCache(state.currentEventId, res);
+      saveEventCache(targetEventId, res);
       upsertEventInDashboardCache(res.event, res.responses || []);
-      state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
-      renderAdminView(res);
+      if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+        state.eventData = res;
+        state.invitedHistory = Array.isArray(res.invited_memo) ? res.invited_memo : [];
+        state.lastEventRenderSig = JSON.stringify({
+          is_admin: res.is_admin,
+          event: res.event,
+          counts: res.counts,
+          responses: res.responses || null,
+          my_response: res.my_response || null,
+          invited_memo: res.invited_memo || null
+        });
+        renderAdminView(res, { preserveEditForm: state.adminEditDirty });
+      }
     }
   } catch (err) {
-    alert('保存エラー（再読み込みして確認してください）: ' + err.message);
+    clearEventCache(targetEventId);
+    clearDashboardCache();
+    alert('保存エラー（最新の状態を再読み込みします）: ' + err.message);
+    if (mySeq === state.routeSeq && state.currentEventId === targetEventId) {
+      state.lastEventRenderSig = '';
+      loadEventAndRender(true, mySeq);
+    }
   } finally {
     state.isSubmitting = false;
     const btnNow = $('btn-admin-save-settings');
     if (btnNow) {
-      btnNow.disabled = false;
-      btnNow.textContent = '編集内容を保存';
+      const isIncompleteNow = Boolean(state.eventData?._isIncompleteStub);
+      btnNow.disabled = isIncompleteNow;
+      btnNow.textContent = isIncompleteNow ? '最新データ同期中...' : '編集内容を保存';
     }
   }
 }
