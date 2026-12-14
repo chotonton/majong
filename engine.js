@@ -1,6 +1,6 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v43 括弧付きURL取り込み対応・入力中満員バッジ同期・Flex長文保護版）
- * 対応GASバージョン: 2026-12-12-v30
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v45 iOS Safari HTTPS直接起動・画面保持対応版）
+ * 対応GASバージョン: 2026-12-12-v31
  * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
 
@@ -521,20 +521,29 @@ function escapeIcsText(str) {
     .replace(/;/g, '\\;');
 }
 
+function isIosDevice() {
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+}
+
+function buildDirectIcsUrl(eventId, dateId) {
+  const params = new URLSearchParams({
+    action: 'download_ics',
+    id: String(eventId || '').trim(),
+    date_id: String(dateId || 'd1').trim()
+  });
+  return `${GAS_API_URL}?${params.toString()}`;
+}
+
 function downloadIcsFile(ev, dateObj, myRes) {
-  if (isInLineClient() && typeof liff !== 'undefined' && liff.openWindow) {
-    const ok = confirm(
-      'LINEアプリ内では iPhoneカレンダー用ファイル(.ics) の保存が制限されることがあります。\n\nSafariなどの外部ブラウザでこのページを開き直しますか？\n（※Googleカレンダーをお使いの場合は左の青いボタンから直接登録できます）'
-    );
-    if (ok) {
-      const rid = myRes?.response_id || getMyResponseId(ev.id);
-      const ridPart = rid ? `&my_rid=${encodeURIComponent(rid)}` : '';
-      liff.openWindow({
-        url: `${getBaseUrl()}?id=${encodeURIComponent(ev.id)}${ridPart}`,
-        external: true
-      });
+  // LINEアプリ内ブラウザでは .ics の直接起動が制限されるため、外部ブラウザ(Safari等)で直接 .ics を開いてカレンダー追加画面へ誘導
+  if (isInLineClient()) {
+    const directUrl = buildDirectIcsUrl(ev.id, dateObj.id);
+    if (typeof liff !== 'undefined' && liff.openWindow) {
+      liff.openWindow({ url: directUrl, external: true });
+      return;
     }
-    return;
   }
 
   const range = computeCalendarRange(dateObj.date, dateObj.time);
@@ -573,13 +582,23 @@ function downloadIcsFile(ev, dateObj, myRes) {
 
   const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
   const url = URL.createObjectURL(blob);
+
+  if (isIosDevice()) {
+    // iOS Safari では blob: URL よりも HTTPS の text/calendar 応答の方が確実に Apple カレンダー追加シートが起動し、元ページも維持できる
+    URL.revokeObjectURL(url);
+    const directUrl = buildDirectIcsUrl(ev.id, dateObj.id);
+    const opened = window.open(directUrl, '_blank', 'noopener');
+    if (!opened) window.location.href = directUrl;
+    return;
+  }
+
   const a = document.createElement('a');
   a.href = url;
   a.download = `mahjong_${dateObj.date || 'event'}.ics`;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
   showToast('カレンダー用ファイル(.ics)を作成しました');
 }
 
@@ -610,7 +629,7 @@ function renderGuestCalendarCard(ev, myRes) {
       <div class="calendar-reg-date">◯ ${escapeHtml(formatDateLabel(d.date, d.time))}${ev.location ? ' ／ ' + escapeHtml(ev.location) : ''}</div>
       <div class="calendar-reg-btns">
         <a href="${escapeHtml(gcalUrl)}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録</a>
-        <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhone / 標準カレンダー (.ics)</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhone / Appleカレンダーに登録</button>
       </div>
     `;
 
@@ -4053,7 +4072,7 @@ function renderBatchGuestView(items, missingIds) {
         row.className = 'multi-ev-cal-row';
         row.innerHTML = `
           <a href="${escapeHtml(gcalUrl)}" target="_blank" rel="noopener" class="btn btn-gcal btn-sm btn-open-gcal">Googleカレンダーに登録${okDates.length > 1 ? ' (' + escapeHtml(formatDateOnly(d.date)) + ')' : ''}</a>
-          <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhoneカレンダー (.ics)</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-dl-ics">iPhoneカレンダーに登録</button>
         `;
         row.querySelector('.btn-open-gcal').addEventListener('click', (e) => {
           if (isInLineClient() && typeof liff !== 'undefined' && liff.openWindow && gcalUrl) {
