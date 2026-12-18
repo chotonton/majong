@@ -1,5 +1,5 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v45 iOS Safari HTTPS直接起動・画面保持対応版）
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v49 初回pageshow誤発火防止・手動再連携戻るボタン保護版）
  * 対応GASバージョン: 2026-12-12-v31
  * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
@@ -18,6 +18,9 @@ const STORAGE_LOCATIONS = 'mj_set_locations_v1';
 const STORAGE_LAST_LINE_NAME = 'mj_set_last_line_name_v1';
 const STORAGE_DASHBOARD_CACHE = 'mj_set_dash_cache_v1';
 const STORAGE_LINE_PROFILE_CACHE = 'mj_set_line_profile_v1';
+const STORAGE_LINE_AUTO_REAUTH = 'mj_set_line_auto_reauth_v1';
+const SESSION_LINE_REAUTH_TS = 'mj_set_line_reauth_ts_v1';
+const LINE_REAUTH_COOLDOWN_MS = 900000;
 const SESSION_EVENT_CACHE_PREFIX = 'mj_set_ev_cache_v1_';
 const SESSION_BATCH_CACHE_PREFIX = 'mj_set_batch_cache_v1_';
 const MAX_BATCH_INVITE = 20;
@@ -48,6 +51,7 @@ const state = {
   liffReady: false,
   lineProfile: null,
   lineNameSyncNeeded: false,
+  lineReauthRedirecting: false,
   isSubmitting: false,
   isSharing: false,
   deletingEventIds: new Set(),
@@ -536,7 +540,25 @@ function buildDirectIcsUrl(eventId, dateId) {
   return `${GAS_API_URL}?${params.toString()}`;
 }
 
+function openExternalTabSafely(url) {
+  // window.open に 'noopener' を渡すと仕様上成功時でも null が返りフォールバック遷移が二重発火するため、
+  // 戻り値を確認したうえで opener を切断して安全に別タブで開く
+  const opened = window.open(url, '_blank');
+  if (opened) {
+    try { opened.opener = null; } catch {}
+    return true;
+  }
+  window.location.href = url;
+  return false;
+}
+
 function downloadIcsFile(ev, dateObj, myRes) {
+  const range = computeCalendarRange(dateObj.date, dateObj.time);
+  if (!range) {
+    showToast('日付情報が不正なためカレンダーファイルを作成できません');
+    return;
+  }
+
   // LINEアプリ内ブラウザでは .ics の直接起動が制限されるため、外部ブラウザ(Safari等)で直接 .ics を開いてカレンダー追加画面へ誘導
   if (isInLineClient()) {
     const directUrl = buildDirectIcsUrl(ev.id, dateObj.id);
@@ -546,9 +568,10 @@ function downloadIcsFile(ev, dateObj, myRes) {
     }
   }
 
-  const range = computeCalendarRange(dateObj.date, dateObj.time);
-  if (!range) {
-    showToast('日付情報が不正なためカレンダーファイルを作成できません');
+  if (isIosDevice()) {
+    // iOS Safari では blob: URL よりも HTTPS の text/calendar 応答の方が確実に Apple カレンダー追加シートが起動し、元ページも維持できる
+    const directUrl = buildDirectIcsUrl(ev.id, dateObj.id);
+    openExternalTabSafely(directUrl);
     return;
   }
 
@@ -582,15 +605,6 @@ function downloadIcsFile(ev, dateObj, myRes) {
 
   const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
   const url = URL.createObjectURL(blob);
-
-  if (isIosDevice()) {
-    // iOS Safari では blob: URL よりも HTTPS の text/calendar 応答の方が確実に Apple カレンダー追加シートが起動し、元ページも維持できる
-    URL.revokeObjectURL(url);
-    const directUrl = buildDirectIcsUrl(ev.id, dateObj.id);
-    const opened = window.open(directUrl, '_blank', 'noopener');
-    if (!opened) window.location.href = directUrl;
-    return;
-  }
 
   const a = document.createElement('a');
   a.href = url;
@@ -933,8 +947,7 @@ async function openLineShare(fallbackText, flexMessage = null) {
     shareText = shareText.slice(0, maxHeadChars).trimEnd() + '\n…（以下省略）' + tailUrl;
     url = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
   }
-  const opened = window.open(url, '_blank', 'noopener');
-  if (!opened) window.location.href = url;
+  openExternalTabSafely(url);
   return true;
 }
 
@@ -1858,23 +1871,155 @@ function waitForLiffSdk(timeoutMs = 5000) {
   });
 }
 
+function markLineAutoReauthEnabled() {
+  try { localStorage.setItem(STORAGE_LINE_AUTO_REAUTH, '1'); } catch {}
+}
+
+function hasLineAutoReauthPreference() {
+  if (safeStorageGet(STORAGE_LINE_AUTO_REAUTH) === '1') return true;
+  if (loadCachedLineProfile()) return true;
+  if (safeStorageGet(STORAGE_LAST_LINE_NAME)) return true;
+  return false;
+}
+
+function isLineReauthInCooldown() {
+  try {
+    const raw = Number(sessionStorage.getItem(SESSION_LINE_REAUTH_TS) || '0');
+    if (raw > 0 && (Date.now() - raw) < LINE_REAUTH_COOLDOWN_MS) return true;
+  } catch {
+    // sessionStorage が使えない環境では無限ループ防止のため自動再認証を行わない
+    return true;
+  }
+  return false;
+}
+
+function markLineReauthAttempt() {
+  try {
+    sessionStorage.setItem(SESSION_LINE_REAUTH_TS, String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearLineReauthAttempt() {
+  try { sessionStorage.removeItem(SESSION_LINE_REAUTH_TS); } catch {}
+}
+
+function buildCleanLiffRedirectUri() {
+  try {
+    const u = new URL(window.location.href);
+    ['code', 'state', 'liffClientId', 'liffRedirectUri', 'error', 'error_description', 'friendship_status_changed'].forEach(k => {
+      u.searchParams.delete(k);
+    });
+    return u.toString();
+  } catch {
+    return window.location.href;
+  }
+}
+
+function isLiffTokenExpiredError(err) {
+  if (typeof liff !== 'undefined' && liff.getAccessToken) {
+    try {
+      if (!liff.getAccessToken()) return true;
+    } catch {}
+  }
+  const code = String(err?.code || err?.status || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (code === '401' || code === 'unauthorized' || code === 'invalid_token') return true;
+  return /401|expired|revoked|invalid_token|unauthorized|access token|not logged in|authentication/.test(msg);
+}
+
+function canTriggerAutoLineReauth(hadAuthCallback = false) {
+  if (hadAuthCallback) return false;
+  if (!isLiffConfigured() || !state.liffReady || typeof liff === 'undefined' || !liff.login) return false;
+  if (isInLineClient()) return false;
+  if (!hasLineAutoReauthPreference()) return false;
+  if (isLineReauthInCooldown()) return false;
+
+  // 認証コールバック直後やキャンセル戻り時は再リダイレクトしない
+  const sp = new URLSearchParams(window.location.search);
+  if (sp.has('error') || sp.has('code') || sp.has('liffClientId') || sp.has('liffRedirectUri')) {
+    return false;
+  }
+
+  // 新規作成画面やフォーム入力中・送信中・削除中は画面遷移させない
+  if (
+    parseUrlParams().view === 'create' ||
+    state.guestFormDirty ||
+    state.batchFormDirty ||
+    state.adminEditDirty ||
+    state.confirmCustomEdited ||
+    state.isSubmitting ||
+    state.isSharing ||
+    state.deletingEventIds.size > 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function triggerAutoLineReauth(hadAuthCallback = false) {
+  if (!canTriggerAutoLineReauth(hadAuthCallback)) return false;
+  if (!markLineReauthAttempt()) return false;
+  markLineAutoReauthEnabled();
+
+  try {
+    if (liff.isLoggedIn && liff.isLoggedIn() && liff.logout) {
+      liff.logout();
+    }
+  } catch {}
+
+  state.lineReauthRedirecting = true;
+  const bar = $('line-status-bar');
+  const textEl = $('line-status-text');
+  const loginBtn = $('btn-line-login');
+  if (bar && textEl) {
+    bar.classList.remove('hidden');
+    textEl.textContent = 'LINE連携の有効期限を更新しています...';
+    if (loginBtn) loginBtn.classList.add('hidden');
+  }
+
+  try {
+    liff.login({ redirectUri: buildCleanLiffRedirectUri() });
+    return true;
+  } catch (e) {
+    state.lineReauthRedirecting = false;
+    console.warn('LINE自動再連携リダイレクト失敗:', e);
+    return false;
+  }
+}
+
 async function initLiffIfAvailable() {
   if (!isLiffConfigured()) return false;
   const sdkLoaded = await waitForLiffSdk(5000);
   if (!sdkLoaded || typeof liff === 'undefined') return false;
   const prevUid = state.lineProfile?.userId || '';
   const prevName = state.lineProfile?.displayName || '';
+  // liff.init() がクエリパラメータを自動削除する前に認証コールバック有無を捕捉
+  const initSp = new URLSearchParams(window.location.search);
+  const hadAuthCallbackError = initSp.has('error');
+  const hadAuthCallback = hadAuthCallbackError || initSp.has('code') || initSp.has('liffClientId') || initSp.has('liffRedirectUri');
   let profileChanged = false;
 
   try {
     await liff.init({ liffId: LIFF_ID });
     state.liffReady = true;
+
+    if (hadAuthCallbackError) {
+      // ログイン画面でキャンセルされた場合、同一セッション内の自動再試行を抑止しURLを掃除
+      markLineReauthAttempt();
+      try { window.history.replaceState({}, '', buildCleanLiffRedirectUri()); } catch {}
+    }
+
     if (liff.isLoggedIn()) {
       try {
         const profile = await liff.getProfile();
         const latestName = String(profile.displayName || '').trim();
         state.lineProfile = { userId: profile.userId, displayName: latestName };
         saveCachedLineProfile(state.lineProfile);
+        markLineAutoReauthEnabled();
+        clearLineReauthAttempt();
 
         const prevLineName = safeStorageGet(STORAGE_LAST_LINE_NAME);
         if (latestName && prevLineName !== latestName) {
@@ -1884,18 +2029,33 @@ async function initLiffIfAvailable() {
           profileChanged = true;
         }
       } catch (profileErr) {
-        console.warn('LINEプロフィール取得失敗（トークン期限切れ等）:', profileErr);
+        if (isLiffTokenExpiredError(profileErr)) {
+          console.warn('LINEトークン期限切れを検知:', profileErr);
+          if (triggerAutoLineReauth(hadAuthCallback)) {
+            return false;
+          }
+          state.lineProfile = null;
+          saveCachedLineProfile(null);
+          if (!isInLineClient() && liff.logout) {
+            try { liff.logout(); } catch {}
+          }
+          if (prevUid) profileChanged = true;
+        } else {
+          // 電波不良などの一時的な通信エラーでは強制ログアウトせずキャッシュを維持
+          console.warn('LINEプロフィール取得の一時エラー（ログイン状態を維持）:', profileErr);
+        }
+      }
+    } else {
+      if (hadAuthCallback) {
+        markLineReauthAttempt();
+      } else if (triggerAutoLineReauth(false)) {
+        return false;
+      }
+      if (prevUid) {
         state.lineProfile = null;
         saveCachedLineProfile(null);
-        if (!isInLineClient() && liff.logout) {
-          try { liff.logout(); } catch {}
-        }
-        if (prevUid) profileChanged = true;
+        profileChanged = true;
       }
-    } else if (prevUid) {
-      state.lineProfile = null;
-      saveCachedLineProfile(null);
-      profileChanged = true;
     }
   } catch (e) {
     console.warn('LIFF初期化スキップ（通常ブラウザ動作）:', e);
@@ -1925,7 +2085,11 @@ function updateLineStatusBar() {
     }
     syncGuestNameUIsAfterLiffReady();
   } else {
-    textEl.textContent = 'LINEログインすると作成・招待イベントの自動同期が使えます';
+    const wasLoggedInBefore = hasLineAutoReauthPreference();
+    textEl.textContent = wasLoggedInBefore
+      ? 'LINE連携の有効期限が切れました（再ログインで自動同期が再開されます）'
+      : 'LINEログインすると作成・招待イベントの自動同期が使えます';
+    loginBtn.textContent = wasLoggedInBefore ? 'LINE再連携' : 'LINEログイン';
     loginBtn.classList.remove('hidden');
     syncGuestNameUIsAfterLiffReady();
   }
@@ -2062,6 +2226,24 @@ async function init() {
   try {
     bindStaticEvents();
     window.addEventListener('popstate', () => { routeFromCurrentUrl(); });
+    window.addEventListener('pageshow', (ev) => {
+      // LINEログイン画面からブラウザの「戻る」(bfcache)で復帰した際に「更新しています...」表示が固着するのを防止
+      // ※初回読み込み直後の通常 pageshow (ev.persisted === false) でリダイレクト中の状態を誤解除しないよう ev.persisted を必須にする
+      if (ev.persisted && state.lineReauthRedirecting) {
+        state.lineReauthRedirecting = false;
+        if (state.liffReady && typeof liff !== 'undefined') {
+          let loggedIn = false;
+          try { loggedIn = Boolean(liff.isLoggedIn && liff.isLoggedIn()); } catch {}
+          if (!loggedIn) {
+            state.lineProfile = null;
+            saveCachedLineProfile(null);
+            clearDashboardCache();
+            clearAllSessionCaches();
+          }
+          updateLineStatusBar();
+        }
+      }
+    });
 
     // 1. キャッシュ済みプロフィールを復元
     const cachedProfile = loadCachedLineProfile();
@@ -2204,13 +2386,15 @@ function bindStaticEvents() {
 
   on('btn-line-login', 'click', () => {
     if (state.liffReady && typeof liff !== 'undefined') {
+      // ログイン画面からブラウザの「戻る」で戻った直後に自動再連携が再度引き戻すのを防ぐ（ログイン成功時に自動解除される）
+      markLineReauthAttempt();
       saveCachedLineProfile(null);
       clearDashboardCache();
       clearAllSessionCaches();
       if (liff.isLoggedIn && liff.isLoggedIn() && !isInLineClient() && liff.logout) {
         try { liff.logout(); } catch {}
       }
-      liff.login({ redirectUri: window.location.href });
+      liff.login({ redirectUri: buildCleanLiffRedirectUri() });
     }
   });
 
