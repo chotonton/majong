@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://script.google.com" crossorigin />
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin />
   <link rel="preconnect" href="https://static.line-scdn.net" crossorigin />
-  <link rel="stylesheet" href="style.css?v=20261212v49" />
+  <link rel="stylesheet" href="style.css?v=20261212v52" />
 </head>
 <body>
   <header class="app-header">
@@ -26,7 +26,10 @@
     <!-- LINEログイン状態バー（LIFF設定時のみ表示） -->
     <div id="line-status-bar" class="line-status-bar hidden">
       <span id="line-status-text"></span>
-      <button type="button" id="btn-line-login" class="btn btn-line btn-sm hidden">LINEログイン</button>
+      <div class="line-status-actions">
+        <button type="button" id="btn-line-login" class="btn btn-line btn-sm hidden">LINEログイン</button>
+        <button type="button" id="btn-line-unlink" class="btn-line-unlink hidden">連携解除</button>
+      </div>
     </div>
 
     <!-- エラー表示ビュー -->
@@ -580,6 +583,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script id="liff-sdk-script" charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js" async></script>
-  <script src="engine.js?v=20261212v49" defer></script>
+  <script src="engine.js?v=20261212v52" defer></script>
 </body>
 </html>

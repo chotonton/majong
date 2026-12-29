@@ -1,5 +1,5 @@
 /**
- * 麻雀セット出欠確認表 - フロントエンドエンジン（v49 初回pageshow誤発火防止・手動再連携戻るボタン保護版）
+ * 麻雀セット出欠確認表 - フロントエンドエンジン（v52 LINE内ブラウザ連携解除ボタン保護・OAuth異常時URL掃除・連携解除競合防止版）
  * 対応GASバージョン: 2026-12-12-v31
  * 最適化点：全画面白幕ロード廃止 / ローカル履歴からの0ms即時枠描画 / 楽観的UI更新(締切・保存・削除・回答) / LIFF完全並列起動 / fetchタイムアウト制御
  */
@@ -18,9 +18,6 @@ const STORAGE_LOCATIONS = 'mj_set_locations_v1';
 const STORAGE_LAST_LINE_NAME = 'mj_set_last_line_name_v1';
 const STORAGE_DASHBOARD_CACHE = 'mj_set_dash_cache_v1';
 const STORAGE_LINE_PROFILE_CACHE = 'mj_set_line_profile_v1';
-const STORAGE_LINE_AUTO_REAUTH = 'mj_set_line_auto_reauth_v1';
-const SESSION_LINE_REAUTH_TS = 'mj_set_line_reauth_ts_v1';
-const LINE_REAUTH_COOLDOWN_MS = 900000;
 const SESSION_EVENT_CACHE_PREFIX = 'mj_set_ev_cache_v1_';
 const SESSION_BATCH_CACHE_PREFIX = 'mj_set_batch_cache_v1_';
 const MAX_BATCH_INVITE = 20;
@@ -51,7 +48,6 @@ const state = {
   liffReady: false,
   lineProfile: null,
   lineNameSyncNeeded: false,
-  lineReauthRedirecting: false,
   isSubmitting: false,
   isSharing: false,
   deletingEventIds: new Set(),
@@ -120,6 +116,11 @@ function isInLineClient() {
     liff.isInClient &&
     liff.isInClient()
   );
+}
+
+function isLikelyInLineClient() {
+  if (isInLineClient()) return true;
+  return !state.liffReady && /Line\//i.test(navigator.userAgent || '');
 }
 
 function canUseShareTargetPicker() {
@@ -1853,7 +1854,7 @@ async function apiPost(payload) {
 /* =====================================================
    LIFF 初期化 & クエリ解析（LINE名変更の自動検知）
 ===================================================== */
-function waitForLiffSdk(timeoutMs = 5000) {
+function waitForLiffSdk(timeoutMs = 8000) {
   if (typeof liff !== 'undefined') return Promise.resolve(true);
   const scriptEl = document.getElementById('liff-sdk-script');
   if (!scriptEl) return Promise.resolve(false);
@@ -1871,39 +1872,9 @@ function waitForLiffSdk(timeoutMs = 5000) {
   });
 }
 
-function markLineAutoReauthEnabled() {
-  try { localStorage.setItem(STORAGE_LINE_AUTO_REAUTH, '1'); } catch {}
-}
-
-function hasLineAutoReauthPreference() {
-  if (safeStorageGet(STORAGE_LINE_AUTO_REAUTH) === '1') return true;
-  if (loadCachedLineProfile()) return true;
-  if (safeStorageGet(STORAGE_LAST_LINE_NAME)) return true;
-  return false;
-}
-
-function isLineReauthInCooldown() {
-  try {
-    const raw = Number(sessionStorage.getItem(SESSION_LINE_REAUTH_TS) || '0');
-    if (raw > 0 && (Date.now() - raw) < LINE_REAUTH_COOLDOWN_MS) return true;
-  } catch {
-    // sessionStorage が使えない環境では無限ループ防止のため自動再認証を行わない
-    return true;
-  }
-  return false;
-}
-
-function markLineReauthAttempt() {
-  try {
-    sessionStorage.setItem(SESSION_LINE_REAUTH_TS, String(Date.now()));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function clearLineReauthAttempt() {
-  try { sessionStorage.removeItem(SESSION_LINE_REAUTH_TS); } catch {}
+function hasLiffAuthCallbackParams() {
+  const sp = new URLSearchParams(window.location.search);
+  return sp.has('code') || sp.has('state') || sp.has('liffClientId') || sp.has('liffRedirectUri') || sp.has('error');
 }
 
 function buildCleanLiffRedirectUri() {
@@ -1930,76 +1901,15 @@ function isLiffTokenExpiredError(err) {
   return /401|expired|revoked|invalid_token|unauthorized|access token|not logged in|authentication/.test(msg);
 }
 
-function canTriggerAutoLineReauth(hadAuthCallback = false) {
-  if (hadAuthCallback) return false;
-  if (!isLiffConfigured() || !state.liffReady || typeof liff === 'undefined' || !liff.login) return false;
-  if (isInLineClient()) return false;
-  if (!hasLineAutoReauthPreference()) return false;
-  if (isLineReauthInCooldown()) return false;
-
-  // 認証コールバック直後やキャンセル戻り時は再リダイレクトしない
-  const sp = new URLSearchParams(window.location.search);
-  if (sp.has('error') || sp.has('code') || sp.has('liffClientId') || sp.has('liffRedirectUri')) {
-    return false;
-  }
-
-  // 新規作成画面やフォーム入力中・送信中・削除中は画面遷移させない
-  if (
-    parseUrlParams().view === 'create' ||
-    state.guestFormDirty ||
-    state.batchFormDirty ||
-    state.adminEditDirty ||
-    state.confirmCustomEdited ||
-    state.isSubmitting ||
-    state.isSharing ||
-    state.deletingEventIds.size > 0
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function triggerAutoLineReauth(hadAuthCallback = false) {
-  if (!canTriggerAutoLineReauth(hadAuthCallback)) return false;
-  if (!markLineReauthAttempt()) return false;
-  markLineAutoReauthEnabled();
-
-  try {
-    if (liff.isLoggedIn && liff.isLoggedIn() && liff.logout) {
-      liff.logout();
-    }
-  } catch {}
-
-  state.lineReauthRedirecting = true;
-  const bar = $('line-status-bar');
-  const textEl = $('line-status-text');
-  const loginBtn = $('btn-line-login');
-  if (bar && textEl) {
-    bar.classList.remove('hidden');
-    textEl.textContent = 'LINE連携の有効期限を更新しています...';
-    if (loginBtn) loginBtn.classList.add('hidden');
-  }
-
-  try {
-    liff.login({ redirectUri: buildCleanLiffRedirectUri() });
-    return true;
-  } catch (e) {
-    state.lineReauthRedirecting = false;
-    console.warn('LINE自動再連携リダイレクト失敗:', e);
-    return false;
-  }
-}
-
 async function initLiffIfAvailable() {
   if (!isLiffConfigured()) return false;
-  const sdkLoaded = await waitForLiffSdk(5000);
+  const sdkLoaded = await waitForLiffSdk(8000);
   if (!sdkLoaded || typeof liff === 'undefined') return false;
   const prevUid = state.lineProfile?.userId || '';
   const prevName = state.lineProfile?.displayName || '';
-  // liff.init() がクエリパラメータを自動削除する前に認証コールバック有無を捕捉
   const initSp = new URLSearchParams(window.location.search);
   const hadAuthCallbackError = initSp.has('error');
-  const hadAuthCallback = hadAuthCallbackError || initSp.has('code') || initSp.has('liffClientId') || initSp.has('liffRedirectUri');
+  const hadAuthCallback = hasLiffAuthCallbackParams();
   let profileChanged = false;
 
   try {
@@ -2007,9 +1917,7 @@ async function initLiffIfAvailable() {
     state.liffReady = true;
 
     if (hadAuthCallbackError) {
-      // ログイン画面でキャンセルされた場合、同一セッション内の自動再試行を抑止しURLを掃除
-      markLineReauthAttempt();
-      try { window.history.replaceState({}, '', buildCleanLiffRedirectUri()); } catch {}
+      showToast('LINEログインがキャンセルされました');
     }
 
     if (liff.isLoggedIn()) {
@@ -2018,8 +1926,6 @@ async function initLiffIfAvailable() {
         const latestName = String(profile.displayName || '').trim();
         state.lineProfile = { userId: profile.userId, displayName: latestName };
         saveCachedLineProfile(state.lineProfile);
-        markLineAutoReauthEnabled();
-        clearLineReauthAttempt();
 
         const prevLineName = safeStorageGet(STORAGE_LAST_LINE_NAME);
         if (latestName && prevLineName !== latestName) {
@@ -2030,35 +1936,30 @@ async function initLiffIfAvailable() {
         }
       } catch (profileErr) {
         if (isLiffTokenExpiredError(profileErr)) {
-          console.warn('LINEトークン期限切れを検知:', profileErr);
-          if (triggerAutoLineReauth(hadAuthCallback)) {
-            return false;
-          }
-          state.lineProfile = null;
-          saveCachedLineProfile(null);
+          // 外部ブラウザの短期LIFFトークン期限切れ時は、期限切れトークンだけ静かにクリアし、
+          // 保存済みのLINE連携情報（userId / displayName）は消さずにそのまま維持する
+          console.warn('LIFFアクセストークン期限切れ（永続LINE連携を維持）:', profileErr);
           if (!isInLineClient() && liff.logout) {
             try { liff.logout(); } catch {}
           }
-          if (prevUid) profileChanged = true;
         } else {
-          // 電波不良などの一時的な通信エラーでは強制ログアウトせずキャッシュを維持
+          // 電波不良などの一時的な通信エラー時も保存済みLINE連携を維持
           console.warn('LINEプロフィール取得の一時エラー（ログイン状態を維持）:', profileErr);
         }
       }
-    } else {
-      if (hadAuthCallback) {
-        markLineReauthAttempt();
-      } else if (triggerAutoLineReauth(false)) {
-        return false;
-      }
-      if (prevUid) {
-        state.lineProfile = null;
-        saveCachedLineProfile(null);
-        profileChanged = true;
-      }
     }
+    // 外部ブラウザで短期LIFFセッションが切れて !liff.isLoggedIn() になっても、
+    // ユーザーが明示的に「連携解除」するまで localStorage のLINE連携（state.lineProfile）を維持する
   } catch (e) {
     console.warn('LIFF初期化スキップ（通常ブラウザ動作）:', e);
+  } finally {
+    if (hadAuthCallback) {
+      // 認証コールバック後の残存クエリ（失敗時の古いcode含む）を確実に掃除
+      const cleanedUrl = buildCleanLiffRedirectUri();
+      if (cleanedUrl !== window.location.href) {
+        try { window.history.replaceState({}, '', cleanedUrl); } catch {}
+      }
+    }
   }
   updateLineStatusBar();
   return profileChanged;
@@ -2068,30 +1969,61 @@ function updateLineStatusBar() {
   const bar = $('line-status-bar');
   const textEl = $('line-status-text');
   const loginBtn = $('btn-line-login');
+  const unlinkBtn = $('btn-line-unlink');
   if (!bar) return;
 
-  if (!isLiffConfigured() || !state.liffReady) {
+  if (!isLiffConfigured()) {
     bar.classList.add('hidden');
     return;
   }
 
-  bar.classList.remove('hidden');
   if (state.lineProfile) {
+    bar.classList.remove('hidden');
     textEl.textContent = `LINE連携中：${state.lineProfile.displayName} さん（イベント自動同期ON）`;
-    loginBtn.classList.add('hidden');
+    if (loginBtn) loginBtn.classList.add('hidden');
+    if (unlinkBtn) unlinkBtn.classList.toggle('hidden', isLikelyInLineClient());
     const joinNameInp = $('ev-admin-join-name');
     if (joinNameInp && !joinNameInp.value.trim() && state.lineProfile.displayName) {
       joinNameInp.value = state.lineProfile.displayName;
     }
     syncGuestNameUIsAfterLiffReady();
-  } else {
-    const wasLoggedInBefore = hasLineAutoReauthPreference();
-    textEl.textContent = wasLoggedInBefore
-      ? 'LINE連携の有効期限が切れました（再ログインで自動同期が再開されます）'
-      : 'LINEログインすると作成・招待イベントの自動同期が使えます';
-    loginBtn.textContent = wasLoggedInBefore ? 'LINE再連携' : 'LINEログイン';
-    loginBtn.classList.remove('hidden');
+  } else if (state.liffReady) {
+    bar.classList.remove('hidden');
+    textEl.textContent = 'LINEログインすると作成・招待イベントの自動同期が使えます';
+    if (loginBtn) {
+      loginBtn.textContent = 'LINEログイン';
+      loginBtn.classList.remove('hidden');
+    }
+    if (unlinkBtn) unlinkBtn.classList.add('hidden');
     syncGuestNameUIsAfterLiffReady();
+  } else {
+    bar.classList.add('hidden');
+  }
+}
+
+async function handleLineUnlink() {
+  if (!state.lineProfile) return;
+  if (state.isSubmitting || state.deletingEventIds.size > 0) {
+    showToast('処理中です。完了してから操作してください');
+    return;
+  }
+  if (!confirm('この端末のLINE連携を解除しますか？\n（作成したイベントデータ自体は消えません）')) return;
+
+  state.lineProfile = null;
+  state.lineNameSyncNeeded = false;
+  saveCachedLineProfile(null);
+  clearDashboardCache();
+  clearAllSessionCaches();
+
+  if (state.liffReady && typeof liff !== 'undefined' && liff.isLoggedIn && liff.isLoggedIn() && !isInLineClient() && liff.logout) {
+    try { liff.logout(); } catch {}
+  }
+
+  updateLineStatusBar();
+  showToast('LINE連携を解除しました');
+
+  if (parseUrlParams().view !== 'create') {
+    await routeFromCurrentUrl();
   }
 }
 
@@ -2226,33 +2158,33 @@ async function init() {
   try {
     bindStaticEvents();
     window.addEventListener('popstate', () => { routeFromCurrentUrl(); });
-    window.addEventListener('pageshow', (ev) => {
-      // LINEログイン画面からブラウザの「戻る」(bfcache)で復帰した際に「更新しています...」表示が固着するのを防止
-      // ※初回読み込み直後の通常 pageshow (ev.persisted === false) でリダイレクト中の状態を誤解除しないよう ev.persisted を必須にする
-      if (ev.persisted && state.lineReauthRedirecting) {
-        state.lineReauthRedirecting = false;
-        if (state.liffReady && typeof liff !== 'undefined') {
-          let loggedIn = false;
-          try { loggedIn = Boolean(liff.isLoggedIn && liff.isLoggedIn()); } catch {}
-          if (!loggedIn) {
-            state.lineProfile = null;
-            saveCachedLineProfile(null);
-            clearDashboardCache();
-            clearAllSessionCaches();
-          }
-          updateLineStatusBar();
-        }
-      }
-    });
 
-    // 1. キャッシュ済みプロフィールを復元
+    // 1. 保存済みのLINE連携プロフィールを0msで復元＆ステータスバー即時反映
     const cachedProfile = loadCachedLineProfile();
     if (cachedProfile) {
       state.lineProfile = cachedProfile;
+      updateLineStatusBar();
     }
 
-    // 2. routeFromCurrentUrl()内でキャッシュを0msで1回だけ即描画し、同時にGAS通信を並列開始
-    //    （LIFF SDKのasync読み込み完了を待たないため初回表示と通信が最速スタート）
+    // 2. LINEログインからの戻り（?code=...&state=...）時は history.replaceState との競合を防ぐため
+    //    先に liff.init() で認証コード交換を完了させてからルーティング描画する
+    if (hasLiffAuthCallbackParams()) {
+      showLoading('LINE連携を確認中...');
+      let profileChanged = false;
+      try {
+        profileChanged = await initLiffIfAvailable();
+      } finally {
+        hideLoading();
+      }
+      if (profileChanged) {
+        clearDashboardCache();
+        clearAllSessionCaches();
+      }
+      await routeFromCurrentUrl();
+      return;
+    }
+
+    // 3. 通常アクセス時はキャッシュを0msで即描画しつつ、GAS通信とLIFF初期化を完全並列実行
     const routePromise = routeFromCurrentUrl();
     initLiffIfAvailable().then(async (profileChanged) => {
       if (profileChanged || state.lineNameSyncNeeded) {
@@ -2386,17 +2318,13 @@ function bindStaticEvents() {
 
   on('btn-line-login', 'click', () => {
     if (state.liffReady && typeof liff !== 'undefined') {
-      // ログイン画面からブラウザの「戻る」で戻った直後に自動再連携が再度引き戻すのを防ぐ（ログイン成功時に自動解除される）
-      markLineReauthAttempt();
-      saveCachedLineProfile(null);
-      clearDashboardCache();
-      clearAllSessionCaches();
       if (liff.isLoggedIn && liff.isLoggedIn() && !isInLineClient() && liff.logout) {
         try { liff.logout(); } catch {}
       }
       liff.login({ redirectUri: buildCleanLiffRedirectUri() });
     }
   });
+  on('btn-line-unlink', 'click', handleLineUnlink);
 
   // 新規作成フォーム
   document.querySelectorAll('.mode-tab').forEach(btn => {
@@ -2841,7 +2769,9 @@ function updateDashBatchBar() {
     ? `選択中：${selectedCount}件`
     : '複数イベントを選んでまとめて招待できます';
 
-  const allFilteredSelected = filtered.length > 0 && filtered.every(ev => state.selectedDashIds.has(ev.id));
+  const maxSelectable = Math.min(filtered.length, MAX_BATCH_INVITE);
+  const selectedInFiltered = filtered.filter(ev => state.selectedDashIds.has(ev.id)).length;
+  const allFilteredSelected = maxSelectable > 0 && selectedInFiltered >= maxSelectable;
   toggleBtn.textContent = allFilteredSelected ? '選択をすべて解除' : '表示中を全選択';
 
   lineBtn.disabled = selectedCount === 0;
@@ -2853,7 +2783,9 @@ function updateDashBatchBar() {
 
 function handleDashSelectToggle() {
   const filtered = state.dashboardEvents.filter(ev => matchesFilter(ev, state.activeFilter));
-  const allSelected = filtered.length > 0 && filtered.every(ev => state.selectedDashIds.has(ev.id));
+  const maxSelectable = Math.min(filtered.length, MAX_BATCH_INVITE);
+  const selectedInFiltered = filtered.filter(ev => state.selectedDashIds.has(ev.id)).length;
+  const allSelected = maxSelectable > 0 && selectedInFiltered >= maxSelectable;
   if (allSelected) {
     state.selectedDashIds.clear();
   } else {
